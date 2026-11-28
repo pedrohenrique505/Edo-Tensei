@@ -85,6 +85,7 @@ Compara dois arquivos `report.txt` (por exemplo, antes e depois de aplicar um pa
 Gate de regressão automatizado: executa o `replay` e retorna `exit 0` (`PASS`) ou `exit 1` (`FAIL`):
 - Com `--baseline`: falha se surgir qualquer novo ponto de anomalia ou se `totalAnomalies` aumentar em relação ao baseline.
 - Sem `--baseline`: falha se `totalAnomalies > N` (padrão `N=0`).
+- Falha se a captura ou o baseline tiver zero frames de batalha.
 
 ---
 
@@ -153,3 +154,20 @@ Compara o retorno da função MIPS recompilada contra o equivalente nativo em C+
 6. **Limites de retenção em memória:** o *ring buffer* guarda até `256` eventos de trace e `128` pontos únicos de anomalia por sessão; no `events.jsonl`, cada ponto único `(cat, fn, ra)` grava no máximo as primeiras `5` ocorrências para evitar arquivos gigantes em bugs a 60 FPS.
 7. **Dependência do overlay visual e screenshots:** o painel `F2` e o overlay 3D→2D requerem build com `PS2X_ENABLE_DEBUG_UI=ON` (padrão atual em `build/`). A captura de screenshots (`--screenshot-on-anomaly`) requer `EDO_ENABLE_PARALLEL_GS=ON` com `EDO_GS_BACKEND=gpu-present` ou `gpu-shadow`. O modo CLI (`report.txt`, `events.jsonl`, `snapshot.txt`) funciona independentemente da UI.
 8. **Armadilha de rebuild:** ao estender o debugger, edite `runtime/debug/battle_debugger.{h,cpp}` (rebuild em ~8–15s). Evite criar novos `.cpp` em `runtime/debug/` sem necessidade (aciona regeração do CMake de ~3,5 min por causa de `CONFIGURE_DEPENDS`) e **nunca** edite `ps2_runtime_macros.h` ou `ps2_runtime.h` para probes (invalida o PCH e dispara rebuild de ~38 min).
+
+## Regenerar a VU1 nativa para a Luta Livre
+
+Uma captura manual registrou cerca de 3,5 FPS com mais de 8 mil chamadas por segundo
+no interpretador da VU1. Quatro dos microprogramas mais caros diferiam dos dumps
+já usados pelo executor nativo em um único par de instruções a `0x0C28`, zerado
+nessa captura. O gerador inclui essas variantes ao encontrar os dumps originais.
+Cada variante tem código próprio e a seleção usa o hash dos 16 KiB completos.
+
+```bash
+python3 tools/gen_vu1_native.py .cache/match-diag/vu1_dumps/*.bin generated/vu1_recompiled.cpp
+/home/zathura/Projects/GhidraMCP/.venv/bin/ninja -C build edo-tensei
+```
+
+Passe outros dumps de VU1 antes do argumento de saída para incluir microprogramas
+de outros confrontos. O gerador aceita os dumps completos e elimina duplicatas
+pelo hash. A tradução gerada fica em `generated/`.
