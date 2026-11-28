@@ -888,18 +888,39 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     out.append("}\n")
     return "\n".join(out)
 
+# Captured in Free Battle with one instruction pair cleared in VU1 memory.
+# Keep the complete hash for each variant, and compile its own instruction
+# stream so the cleared pair is never executed as the original instruction.
+CLEARED_PAIR_VARIANTS = {
+    0x191404B8803C1AF0: 0x64FAA6A81F772AF0,
+    0x63B1A7D897BEF8CF: 0x3F61BEE2A74068CF,
+    0x76548714FC26FB7A: 0x66629E92A369CB7A,
+    0xF0EACBC321EC9DFC: 0x158B4A025D8C6DFC,
+}
+
+
+def add_captured_variants(programs: dict[int, bytes]) -> None:
+    pair_offset = 0x0C28
+    for original, expected in CLEARED_PAIR_VARIANTS.items():
+        if original not in programs or expected in programs:
+            continue
+        data = programs[original]
+        variant = data[:pair_offset] + bytes(8) + data[pair_offset + 8:]
+        if hash64(variant) != expected:
+            raise RuntimeError(f"Unexpected VU1 variant hash for {original:016x}")
+        programs[expected] = variant
+
+
 def main():
     inputs = sys.argv[1:-1]
     out_path = sys.argv[-1]
-    progs = []
-    seen_hash = set()
-    for i, path in enumerate(inputs):
-        b = open(path, "rb").read()
-        h = hash64(b)
-        if h in seen_hash:
-            continue
-        seen_hash.add(h)
-        progs.append((f"prog_{len(progs)}_{h:016x}", h, b))
+    programs = {}
+    for path in inputs:
+        with open(path, "rb") as capture:
+            data = capture.read()
+        programs.setdefault(hash64(data), data)
+    add_captured_variants(programs)
+    progs = [(f"prog_{i}_{h:016x}", h, data) for i, (h, data) in enumerate(programs.items())]
 
     header = """// Gerado por tools/gen_vu1_native.py - Executor nativo VU1 para microprogramas quentes.
 #include "runtime/ps2_vu1.h"
