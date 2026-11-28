@@ -344,9 +344,15 @@ def parse(path):
 
 report_path, baseline_path, max_anoms = sys.argv[1], sys.argv[2], int(sys.argv[3])
 mCurr, aCurr = parse(report_path)
+if int(mCurr.get("battleFrame", "0")) == 0:
+    print("[battle-debug:check] FAIL: o replay terminou antes da luta")
+    sys.exit(1)
 total = int(mCurr.get("totalAnomalies", "0"))
 if baseline_path:
     mBase, aBase = parse(baseline_path)
+    if int(mBase.get("battleFrame", "0")) == 0:
+        print("[battle-debug:check] FAIL: o baseline nao contem frames de luta")
+        sys.exit(1)
     base_total = int(mBase.get("totalAnomalies", "0"))
     new_sites = sorted(set(aCurr) - set(aBase))
     resolved = sorted(set(aBase) - set(aCurr))
