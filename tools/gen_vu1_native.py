@@ -636,7 +636,7 @@ def emit_lower(pc: int, lo: int, lines: list) -> bool:
                     lines.append(f"    vi[{vit}] = (int32_t)(st.itop & 0x3FFu);")
                 return True
             if f2 == 0x6C:  # XGKICK
-                lines.append(f"    vu1Xgkick((uint32_t)(uint16_t)vi[{vis}], vuData, dataSize, gs, memory, outGifHash, outGifBytes, replaySink);")
+                lines.append(f"    flushXgkick(); xgkickPending = true; xgkickAddr = (uint32_t)(uint16_t)vi[{vis}];")
                 return True
             if f2 == 0x79:  # ESIN
                 comp = (lo >> 21) & 3
@@ -764,6 +764,8 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     out.append("  };")
     out.append("  bool branchPending = false; int branchDelay = 0; uint32_t branchTarget = 0u;")
     out.append("  bool ebit = false;")
+    out.append("  bool xgkickPending = false; uint32_t xgkickAddr = 0u;")
+    out.append("  auto flushXgkick = [&]() { if (xgkickPending) { xgkickPending = false; vu1Xgkick(xgkickAddr, vuData, dataSize, gs, memory, outGifHash, outGifBytes, replaySink); } };")
     out.append("  int viBakReg = 0; int32_t viBakVal = 0;")
     out.append("  auto readBranchVi = [&](int r) noexcept -> int32_t { return (r != 0 && r == viBakReg) ? viBakVal : vi[r]; };")
     out.append("  switch (pc) {")
@@ -772,6 +774,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     out.append("  default: goto done;")
     out.append("  }")
     out.append("branch_dispatch:")
+    out.append("  flushXgkick();")
     out.append("  switch (pc) {")
     for pc in branch_targets_sorted:
         out.append(f"  case 0x{pc:04X}u: goto L_{pc:04X};")
@@ -869,6 +872,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
         out.append("  }")
 
     out.append("done:")
+    out.append("  flushXgkick();")
     out.append("  if (qPending) { q = qVal; }")
     out.append("  if (pPending) { p = pVal; }")
     out.append("  commitMac(0xFFFFFFFFu);")
@@ -888,15 +892,14 @@ def main():
     inputs = sys.argv[1:-1]
     out_path = sys.argv[-1]
     progs = []
-    seen_prefix = set()
+    seen_hash = set()
     for i, path in enumerate(inputs):
         b = open(path, "rb").read()
         h = hash64(b)
-        ph = hash64(b[:min(len(b), 0x200)])
-        if ph in seen_prefix:
+        if h in seen_hash:
             continue
-        seen_prefix.add(ph)
-        progs.append((f"prog_{len(progs)}_{h:016x}", h, ph, b))
+        seen_hash.add(h)
+        progs.append((f"prog_{len(progs)}_{h:016x}", h, b))
 
     header = """// Gerado por tools/gen_vu1_native.py - Executor nativo VU1 para microprogramas quentes.
 #include "runtime/ps2_vu1.h"
@@ -1013,14 +1016,12 @@ static void vu1Xgkick(uint32_t qwordAddr, uint8_t *vuData, uint32_t dataSize,
 }
 
 """
-    bodies = [gen_program(name, h, b) for name, h, ph, b in progs]
+    bodies = [gen_program(name, h, b) for name, h, b in progs]
     dispatch = ["static bool edoVu1NativeExecute(uint64_t codeHash, VU1State &st, uint8_t *vuData, uint32_t dataSize,",
                 "                                GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {",
                 "  switch (codeHash) {"]
-    for name, h, ph, _ in progs:
+    for name, h, _ in progs:
         dispatch.append(f"  case 0x{h:016X}ull:")
-        if ph != h:
-            dispatch.append(f"  case 0x{ph:016X}ull:")
         dispatch.append(f"    return run_{name}(st, vuData, dataSize, gs, memory, outGifHash, outGifBytes, replaySink);")
     dispatch.append("  default: return false;")
     dispatch.append("  }")

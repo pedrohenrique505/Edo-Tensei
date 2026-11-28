@@ -1,0 +1,22 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: remover dispatch de VU1 nativa por prefixHash
+
+Cinco microprogramas distintos de batalha compartilham os primeiros 512 bytes
+(prefixHash 0xd46cb9af082ef840), divergindo em ate 358 qwords entre 0x368 e
+0xe98. O fallback por prefixHash despachava para o microprograma errado.
+Mantemos apenas o dispatch por codeHash completo de 16 KiB.
+
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -2311,11 +2311,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         const bool wantObserve = vuObserve();
+         if (g_vu1NativeExecutor(masks.codeHash, m_state, vuData, dataSize, gs, memory,
+                                 wantObserve ? &vuGifHash : nullptr,
+                                 wantObserve ? &vuGifBytes : nullptr,
+-                                vuReplaySink) ||
+-            g_vu1NativeExecutor(masks.prefixHash, m_state, vuData, dataSize, gs, memory,
+-                                wantObserve ? &vuGifHash : nullptr,
+-                                wantObserve ? &vuGifBytes : nullptr,
+                                 vuReplaySink))
+         {
+             profUsedNative = true;
