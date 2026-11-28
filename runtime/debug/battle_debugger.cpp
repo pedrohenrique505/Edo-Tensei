@@ -1574,11 +1574,14 @@ void BattleDebugger::writeJsonlTraceLocked(const TraceEvent &ev)
 {
     if (!m_jsonlFile)
         return;
+    const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     std::fprintf(m_jsonlFile,
-                 "{\"type\":\"trace\",\"seq\":%llu,\"frame\":%llu,\"cat\":\"%s\","
+                 "{\"type\":\"trace\",\"seq\":%llu,\"frame\":%llu,\"monotonic_ns\":%lld,\"cat\":\"%s\","
                  "\"fn\":\"0x%08X\",\"ra\":\"0x%08X\",\"summary\":\"%s\"}\n",
                  static_cast<unsigned long long>(ev.seq),
                  static_cast<unsigned long long>(ev.battleFrame),
+                 static_cast<long long>(timestamp),
                  categoryName(ev.category),
                  ev.funcAddr,
                  ev.callerRa,
