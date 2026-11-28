@@ -53,7 +53,7 @@ Executa a captura automatizada de Luta Livre (`tools/luta_livre.sh reproduzir`) 
 
 Artefatos gerados:
 - `report.txt` — resumo geral (`battleFrame`, `totalAnomalies`, `mathChecks`, `mathMismatches`, `preemptedSkips`, `hostMathOverrides`), `FIRST ANOMALY`, estado atual e último estado bom da câmera, estado de `P1`/`P2`, lista de anomalias únicas deduplicadas (com `stack=`) e últimos eventos do *ring buffer*.
-- `events.jsonl` — stream JSON Lines (1 objeto JSON por linha, *flushed* imediatamente) contendo anomalias (primeiras 5 ocorrências de cada ponto, incluindo `"stack"`) e traces ativados.
+- `events.jsonl` — stream JSON Lines (1 objeto JSON por linha, *flushed* imediatamente) contendo anomalias (primeiras 5 ocorrências de cada ponto, incluindo `"stack"`) e traces ativados. Os traces incluem `monotonic_ns`, que permite calcular a cadência das atualizações de batalha a partir das diferenças de tempo e de `frame`. O FPS apresentado pelo GS é uma medida distinta.
 - `snapshot.txt` — dump em hex (`u32`) + `float` das structs `CAMERA_OBJ`, `FIGHTER_P1`, `FIGHTER_P2` e faixas extras de `--watch`, sinalizando `<<< BAD` em valores corrompidos.
 - `screenshots/` *(quando `--screenshot-on-anomaly` está ativo)* — quadros PPM (`first_anomaly_fN.ppm`, `visual_anomaly_fN.ppm`, `final_fN.ppm`) capturados diretamente do `paraLLEl-GS`.
 - `run.log` — saída completa (`stdout` + `stderr`) do processo.
