@@ -660,6 +660,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     branch_targets = set()
     entry_labels = {0}
     has_branch = [False] * len(pairs)
+    direct_branch_tgt = [None] * len(pairs)
     has_ebit = [False] * len(pairs)
     has_jr = False
     jr_extra_targets = set()
@@ -679,6 +680,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
                 tgt = (i * 8 + 8 + imm11(lo) * 8) & 0x3FF8
                 if tgt in valid_pc_set:
                     branch_targets.add(tgt)
+                    direct_branch_tgt[i] = tgt
                 if i + 2 < len(pairs) and (pairs[i + 2][0] or pairs[i + 2][1]):
                     jr_extra_targets.add((i + 2) * 8)
             elif top in (0x24, 0x25):
@@ -702,12 +704,24 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     # Compute per-pair need_mac window (only emit normMac/pushMac within 10 pairs of a flag reader,
     # or across branches targeting a flag-reading window) so hot vertex loops stay branchless & fast.
     pair_needs_mac = [False] * len(pairs)
+    pair_needs_cyc = [False] * len(pairs)
+    is_vi_branch = [False] * len(pairs)
     flag_readers = []
     for i, (lo, hi) in enumerate(pairs):
-        if (hi & 0x80000000) == 0 and ((lo >> 25) & 0x7F) in (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B):
-            flag_readers.append(i)
-            for k in range(max(0, i - 10), i + 1):
-                pair_needs_mac[k] = True
+        if (hi & 0x80000000) == 0:
+            top = (lo >> 25) & 0x7F
+            if top in (0x24, 0x25, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F):
+                is_vi_branch[i] = True
+            if top in (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B):
+                flag_readers.append(i)
+                for k in range(max(0, i - 10), i + 1):
+                    pair_needs_mac[k] = True
+                    pair_needs_cyc[k] = True
+            elif top == 0x40 and (lo & 0x3F) >= 0x3C:
+                f2 = (lo & 3) | ((lo >> 4) & 0x7C)
+                if f2 in (0x38, 0x39, 0x3A) or (0x70 <= f2 <= 0x7D and f2 != 0x7B):
+                    for k in range(max(0, i - 4), min(len(pairs), i + 12)):
+                        pair_needs_cyc[k] = True
     if flag_readers:
         for i, (lo, hi) in enumerate(pairs):
             if has_branch[i]:
@@ -715,15 +729,22 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
                 if top in (0x24, 0x25):
                     for k in range(max(0, i - 6), min(len(pairs), i + 2)):
                         pair_needs_mac[k] = True
+                        pair_needs_cyc[k] = True
                 else:
                     tgt_idx = ((i * 8 + 8 + imm11(lo) * 8) & 0x3FF8) // 8
                     if tgt_idx < len(pairs) and any(pair_needs_mac[t] for t in range(tgt_idx, min(len(pairs), tgt_idx + 6))):
                         for k in range(max(0, i - 6), min(len(pairs), i + 2)):
                             pair_needs_mac[k] = True
+                            pair_needs_cyc[k] = True
+    # Only save viBakReg on pairs that can immediately precede an integer branch (next pair or branch delay slot).
+    pair_needs_vi_bak = [False] * len(pairs)
+    for i in range(len(pairs)):
+        if (i + 1 < len(pairs) and is_vi_branch[i + 1]) or (i > 0 and has_branch[i - 1]):
+            pair_needs_vi_bak[i] = True
     has_fmand = bool(flag_readers)
 
     out = []
-    out.append(f"__attribute__((optimize(\"O1\"))) static bool run_{name}(VU1State &st, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {{")
+    out.append(f"__attribute__((optimize(\"O2\", \"no-gcse\", \"no-tree-pre\"))) static bool run_{name}(VU1State &st, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {{")
     out.append("  uint32_t pc = st.pc & 0x3FF8u;")
     out.append("  switch (pc) {")
     for pc in all_labels_sorted:
@@ -743,24 +764,25 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     out.append("  uint32_t vfReady[32][4]{};")
     out.append("  bool qPending = false; float qVal = 0.0f; uint32_t qReady = 0u;")
     out.append("  bool pPending = false; float pVal = 0.0f; uint32_t pReady = 0u;")
-    out.append("  struct MacSlot { uint32_t mac; uint32_t status; uint32_t ready; uint32_t issue; bool valid; bool isFsset; bool writesStatus; };")
-    out.append("  MacSlot macPipe[8]{}; uint32_t macHead = 0u;")
+    out.append("  struct MacSlot { uint32_t mac; uint32_t status; uint32_t ready; uint32_t issue; bool isFsset; bool writesStatus; };")
+    out.append("  MacSlot macPipe[8]; uint32_t macHead = 0u; uint32_t macMask = 0u;")
     out.append("  auto commitMac = [&](uint32_t c) noexcept {")
+    out.append("    if (!macMask) return;")
     out.append("    for (uint32_t k = 0; k < 8u; ++k) {")
     out.append("      uint32_t idx = (macHead + k) & 7u;")
-    out.append("      if (macPipe[idx].valid && macPipe[idx].ready <= c) {")
+    out.append("      if ((macMask & (1u << idx)) && macPipe[idx].ready <= c) {")
     out.append("        if (macPipe[idx].isFsset) { statusReg = (statusReg & 0x3Fu) | macPipe[idx].status; }")
     out.append("        else { macReg = macPipe[idx].mac; if (macPipe[idx].writesStatus) { uint32_t s = ((macReg & 0xFu) ? 1u : 0u) | ((macReg & 0xF0u) ? 2u : 0u) | ((macReg & 0xF00u) ? 4u : 0u) | ((macReg & 0xF000u) ? 8u : 0u); statusReg = (statusReg & 0xFC0u) | s | (s << 6); } }")
-    out.append("        macPipe[idx].valid = false;")
+    out.append("        macMask &= ~(1u << idx);")
     out.append("      }")
     out.append("    }")
     out.append("  };")
     out.append("  auto pushMac = [&](uint32_t m, uint32_t r) noexcept {")
-    out.append("    macPipe[macHead & 7u] = {m, 0u, r, cyc, true, false, true}; ++macHead;")
+    out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {m, 0u, r, cyc, false, true}; macMask |= (1u << idx); ++macHead;")
     out.append("  };")
     out.append("  auto pushFsset = [&](uint32_t s, uint32_t r) noexcept {")
-    out.append("    for (uint32_t k = 0; k < 8u; ++k) { if (macPipe[k].valid && macPipe[k].issue == cyc) macPipe[k].writesStatus = false; }")
-    out.append("    macPipe[macHead & 7u] = {0u, s, r, cyc, true, true, false}; ++macHead;")
+    out.append("    if (macMask) { for (uint32_t k = 0; k < 8u; ++k) { if ((macMask & (1u << k)) && macPipe[k].issue == cyc) macPipe[k].writesStatus = false; } }")
+    out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {0u, s, r, cyc, true, false}; macMask |= (1u << idx); ++macHead;")
     out.append("  };")
     out.append("  bool branchPending = false; int branchDelay = 0; uint32_t branchTarget = 0u;")
     out.append("  bool ebit = false;")
@@ -792,19 +814,21 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
             out.append(f"L_{pc:04X}:")
         out.append("  {")
 
-        # Per-lane stall tracking for accurate 7-cycle DIV and 4-cycle FMAND
+        # Per-lane stall tracking only inside DIV/EFU/FMAND windows
         r_lanes = upper_read_lanes(hi)
         l_lanes, l_write, l_wmask = lower_vf_lanes(lo, i_bit)
-        all_reads = dict(r_lanes)
-        for r, m in l_lanes.items():
-            all_reads[r] = all_reads.get(r, 0) | m
-        if all_reads:
-            checks = []
-            for r in sorted(all_reads):
-                for c in lanes_from_dest(all_reads[r]):
-                    checks.append(f"if (vfReady[{r}][{c}] > cyc) {{ cyc = vfReady[{r}][{c}]; viBakReg = 0; }}")
-            if checks:
-                out.append("    " + " ".join(checks))
+        need_cyc_here = pair_needs_cyc[idx]
+        if need_cyc_here:
+            all_reads = dict(r_lanes)
+            for r, m in l_lanes.items():
+                all_reads[r] = all_reads.get(r, 0) | m
+            if all_reads:
+                checks = []
+                for r in sorted(all_reads):
+                    for c in lanes_from_dest(all_reads[r]):
+                        checks.append(f"if (vfReady[{r}][{c}] > cyc) {{ cyc = vfReady[{r}][{c}]; viBakReg = 0; }}")
+                if checks:
+                    out.append("    " + " ".join(checks))
 
         # Pipeline stalls for lower FDIV (WAITQ/DIV/SQRT/RSQRT) and EFU (WAITP/E*) happen BEFORE upper executes!
         if not i_bit and ((lo >> 25) & 0x7F) == 0x40 and (lo & 0x3F) >= 0x3C:
@@ -818,8 +842,9 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
         u_wmask = dest_mask(hi) if u_write != 0 else 0
         shadow_reg = u_write if (u_write != 0 and (u_write in l_lanes or u_write == l_write)) else 0
         vi_w = lower_vi_write(lo, i_bit)
+        need_vibak_here = pair_needs_vi_bak[idx]
 
-        if vi_w != 0:
+        if need_vibak_here and vi_w != 0:
             out.append(f"    int32_t oldVi = vi[{vi_w}];")
 
         need_mac_here = pair_needs_mac[idx]
@@ -843,18 +868,20 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
             if not emit_lower(pc, lo, out):
                 raise RuntimeError(f"Unsupported lower op 0x{lo:08X} at pc=0x{pc:04X}")
 
-        if vi_w != 0:
-            out.append(f"    viBakReg = {vi_w}; viBakVal = oldVi;")
-        else:
-            out.append("    viBakReg = 0;")
+        if need_vibak_here:
+            if vi_w != 0:
+                out.append(f"    viBakReg = {vi_w}; viBakVal = oldVi;")
+            else:
+                out.append("    viBakReg = 0;")
 
-        # Update per-lane vfReady for FMAC write (latency 4) and lower load write (latency 1)
-        if u_write != 0 and u_wmask != 0:
-            ups = " ".join(f"vfReady[{u_write}][{c}] = cyc + 4u;" for c in lanes_from_dest(u_wmask))
-            out.append(f"    {ups}")
-        if l_write != 0 and l_wmask != 0 and l_write != u_write:
-            lps = " ".join(f"vfReady[{l_write}][{c}] = cyc + 1u;" for c in lanes_from_dest(l_wmask))
-            out.append(f"    {lps}")
+        # Update per-lane vfReady only inside DIV/EFU/FMAND windows
+        if need_cyc_here:
+            if u_write != 0 and u_wmask != 0:
+                ups = " ".join(f"vfReady[{u_write}][{c}] = cyc + 4u;" for c in lanes_from_dest(u_wmask))
+                out.append(f"    {ups}")
+            if l_write != 0 and l_wmask != 0 and l_write != u_write:
+                lps = " ".join(f"vfReady[{l_write}][{c}] = cyc + 1u;" for c in lanes_from_dest(l_wmask))
+                out.append(f"    {lps}")
 
         out.append("    ++cyc;")
         next_pc = (pc + 8) & 0x3FF8
@@ -868,7 +895,11 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
         elif e_bit:
             out.append("    ebit = true;")
         if may_be_branch_delay:
-            out.append("    if (branchPending) { if (branchDelay > 0) { --branchDelay; } else { pc = branchTarget; branchPending = false; goto branch_dispatch; } }")
+            if idx > 0 and direct_branch_tgt[idx - 1] is not None and not has_branch[idx] and not (idx >= 2 and has_branch[idx - 2]) and pc not in all_labels:
+                dtgt = direct_branch_tgt[idx - 1]
+                out.append(f"    if (branchPending) {{ branchPending = false; flushXgkick(); goto L_{dtgt:04X}; }}")
+            else:
+                out.append("    if (branchPending) { if (branchDelay > 0) { --branchDelay; } else { pc = branchTarget; branchPending = false; goto branch_dispatch; } }")
         out.append("  }")
 
     out.append("done:")

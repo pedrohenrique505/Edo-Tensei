@@ -168,6 +168,13 @@ python3 tools/gen_vu1_native.py .cache/match-diag/vu1_dumps/*.bin generated/vu1_
 /home/zathura/Projects/GhidraMCP/.venv/bin/ninja -C build edo-tensei
 ```
 
+Para capturar todos os microprogramas de uma luta, rode a captura com
+`EDO_DIAG_GS=1 EDO_DUMP_VU1_DIR=<dir>` (o perfil por hash só fica ativo
+enquanto o overlay `BTL` está carregado) e copie os `.bin` para
+`.cache/match-diag/vu1_dumps/`. Com os 30 microprogramas da Luta Livre
+compilados, a luta passou de ~18 para ~26 FPS de batalha; antes, dez deles
+rodavam no interpretador (~13% da GameThread em média).
+
 Passe outros dumps de VU1 antes do argumento de saída para incluir microprogramas
 de outros confrontos. O gerador aceita os dumps completos e elimina duplicatas
 pelo hash. A tradução gerada fica em `generated/`.
