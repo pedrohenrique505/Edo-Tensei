@@ -1,0 +1,39 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: limitar catch-up do VBlank a 3 periodos
+
+Com a emulacao atrasada, os deadlines de host acumulados ficavam no passado e
+os VBlanks atrasados disparavam em sequencia (picos de FPS muito acima de 60 Hz
+e dessincronia do replay de pad por relogio). Mantem divida maxima de 3
+periodos; PS2X_VBLANK_CATCHUP=1 restaura o comportamento antigo.
+
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -34,6 +34,7 @@
+     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
+     constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
++    constexpr auto kVBlankMaxCatchUp = 3 * kVBlankPeriod;
+     constexpr uint64_t kAlarmTickMicroseconds = 64u;
+     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
+ 
+@@ -1915,8 +1916,19 @@
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               scheduled.hostDeadline + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
++                // When emulation falls behind real time the accumulated host
++                // deadlines end up in the past. Unbounded, every late VBlank would
++                // fire back to back after a slow stretch (loading, heavy scenes),
++                // pushing the frame rate far above 60 Hz and desyncing wall-clock
++                // pad replays. Keep a small debt so light frames can still make up
++                // for heavy ones, and drop anything older than that.
++                auto nextHostDeadline = scheduled.hostDeadline + kVBlankPeriod;
++                const auto hostNow = std::chrono::steady_clock::now();
++                static const bool allowCatchUp = std::getenv("PS2X_VBLANK_CATCHUP") != nullptr;
++                if (!allowCatchUp && nextHostDeadline + kVBlankMaxCatchUp < hostNow)
++                    nextHostDeadline = hostNow - kVBlankMaxCatchUp;
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+-                              scheduled.hostDeadline + kVBlankPeriod,
++                              nextHostDeadline,
+                               EeEvent{EeEventType::VBlankStart, 0, 0});
+             }
+             processEvent(scheduled.event);
