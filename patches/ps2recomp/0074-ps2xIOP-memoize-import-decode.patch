@@ -1,0 +1,121 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xIOP: memoizar IopImportRegistry::decode por PC
+
+decode() varria ate 64 KiB para tras a cada stub de import executado. Cache por
+PC, invalidado em reset, registro/liberacao de export, eraseRange e carga de IRX.
+
+--- a/ps2xIOP/src/emulator/imports/iop_imports.h
++++ b/ps2xIOP/src/emulator/imports/iop_imports.h
+@@ -6,6 +6,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace ps2x::iop::detail
+@@ -32,6 +33,7 @@
+         [[nodiscard]] uint32_t resolve(std::string_view library, uint16_t ordinal, std::optional<uint16_t> version = std::nullopt) const;
+         [[nodiscard]] int32_t setRebootTimeLibraryHandlingMode(uint32_t address, uint32_t mode);
+         void eraseRange(uint32_t base, uint32_t size);
++        void invalidateDecodeCache() { m_decodeCache.clear(); }
+ 
+     private:
+         struct ExportLibrary
+@@ -44,7 +46,16 @@
+ 
+         [[nodiscard]] const ExportLibrary *findLibrary(std::string_view name, std::optional<uint16_t> version) const;
+ 
++        struct DecodeCacheEntry
++        {
++            uint32_t table = 0; // 0 = not an import stub
++            IopImportCall call;
++        };
++
+         IopMemory &m_memory;
+         std::map<uint32_t, ExportLibrary> m_libraries;
++        // decode() runs on every import-stub-shaped "jr ra; addiu zero" and scans
++        // up to 64 KiB backwards. Memoize per PC; cleared when modules change.
++        mutable std::unordered_map<uint32_t, DecodeCacheEntry> m_decodeCache;
+     };
+ }
+--- a/ps2xIOP/src/emulator/imports/iop_imports.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_imports.cpp
+@@ -43,6 +43,7 @@
+     void IopImportRegistry::reset()
+     {
+         m_libraries.clear();
++        m_decodeCache.clear();
+     }
+ 
+     std::optional<IopImportCall> IopImportRegistry::decode(uint32_t pc) const
+@@ -54,6 +55,19 @@
+             return std::nullopt;
+ 
+         const uint32_t physicalPc = IopMemory::physicalAddress(pc);
++        if (const auto cached = m_decodeCache.find(physicalPc); cached != m_decodeCache.end())
++        {
++            const DecodeCacheEntry &entry = cached->second;
++            if (entry.table == 0u)
++                return std::nullopt;
++            if (m_memory.read32(entry.table) == kImportMagic)
++            {
++                IopImportCall call = entry.call;
++                call.ordinal = static_cast<uint16_t>(delay & 0xFFFFu);
++                return call;
++            }
++            m_decodeCache.erase(cached);
++        }
+         const uint32_t searchBegin = physicalPc > 0x10000u ? physicalPc - 0x10000u : 0u;
+         for (uint32_t candidate = physicalPc & ~3u; candidate >= searchBegin + 20u; candidate -= 4u)
+         {
+@@ -89,18 +103,22 @@
+             }
+             if (valid)
+             {
+-                return IopImportCall{
++                IopImportCall call{
+                     trimLibraryName(name),
+                     static_cast<uint16_t>(delay & 0xFFFFu),
+                     m_memory.read16(table + 8u),
+                 };
++                m_decodeCache[physicalPc] = DecodeCacheEntry{table, call};
++                return call;
+             }
+         }
++        m_decodeCache[physicalPc] = DecodeCacheEntry{};
+         return std::nullopt;
+     }
+ 
+     bool IopImportRegistry::registerExportTable(uint32_t address)
+     {
++        m_decodeCache.clear();
+         const uint32_t physical = IopMemory::physicalAddress(address);
+         if (physical + 20u > IopMemory::RamSize ||
+             m_memory.read32(physical) != kExportMagic)
+@@ -129,6 +147,7 @@
+ 
+     bool IopImportRegistry::releaseExportTable(uint32_t address)
+     {
++        m_decodeCache.clear();
+         return m_libraries.erase(IopMemory::physicalAddress(address)) != 0u;
+     }
+ 
+@@ -184,6 +203,7 @@
+ 
+     void IopImportRegistry::eraseRange(uint32_t base, uint32_t size)
+     {
++        m_decodeCache.clear();
+         for (auto library = m_libraries.begin(); library != m_libraries.end();)
+         {
+             if (library->first >= base && library->first < base + size)
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -627,6 +627,7 @@
+             if (!loaded.relocationsComplete)
+                 log(LogLevel::Warning, "[IOP] one or more IRX relocations were unsupported");
+ 
++            imports.invalidateDecodeCache();
+             Module module;
+             module.id = nextModuleId++;
+             module.path = std::move(path);
