@@ -20,6 +20,7 @@
 #include "ps2_recompiled_functions.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -36,6 +37,8 @@
 
 #ifdef EDO_HAS_CTORS
 extern void edoRegisterCtorFunctions(PS2Runtime &runtime);
+// Definido em ps2_vu1_core.cpp: restringe perfis (PS2X_PERF + EDO_DIAG_GS) ao overlay BTL.
+extern std::atomic<bool> g_edoDiagBattleActive;
 #endif
 
 struct EdoOverlayEntry
@@ -453,6 +456,7 @@ namespace
         {
             if (activeId == 1u)
             {
+                g_edoDiagBattleActive.store(false, std::memory_order_relaxed);
                 edo_debug::BattleDebugger::instance().onBtlOverlayDeactivated(*runtime);
                 runtime->replaceFunction(0x00726550u, nullptr);
             }
@@ -475,6 +479,7 @@ namespace
             {
                 runtime->registerFunction(0x00726550u, &ovlBtlFunc00726550);
                 edo_debug::BattleDebugger::instance().onBtlOverlayActivated(*runtime);
+                g_edoDiagBattleActive.store(true, std::memory_order_relaxed);
             }
             activeEntries = nextEntries;
             activeCount = nextCount;

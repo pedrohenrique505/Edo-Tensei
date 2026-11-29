@@ -13,11 +13,14 @@
 #include "device.hpp"
 #include "gs_interface.hpp"
 #include "thread_id.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+
+extern std::atomic<bool> g_edoDiagBattleActive;
 
 namespace
 {
@@ -108,7 +111,8 @@ public:
 
     void onGifPacket(const uint8_t *data, uint32_t sizeBytes) override
     {
-        const auto t0 = m_profEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool timeThis = m_profEnabled || (diagBattle());
+        const auto t0 = timeThis ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
             return;
@@ -157,12 +161,11 @@ public:
             off += 16;
             if (flg == 0)
             {
-                uint32_t adMask = 0;
-                for (uint32_t r = 0; r < nreg; ++r)
-                    if (((tagHi >> (r * 4)) & 0xf) == 0x0e)
-                        adMask |= (1u << r);
+                const uint64_t regMask = (nreg == 16u) ? ~0ull : ((1ull << (nreg * 4u)) - 1ull);
+                const uint64_t adXor = (tagHi ^ 0xEEEEEEEEEEEEEEEEull) | ~regMask;
+                const bool hasAd = (((adXor - 0x1111111111111111ull) & ~adXor & 0x8888888888888888ull) != 0ull);
                 const size_t totalQwords = static_cast<size_t>(nloop) * nreg;
-                if (adMask == 0)
+                if (!hasAd)
                 {
                     const size_t payloadBytes = totalQwords * 16;
                     off += (payloadBytes <= sizeBytes - off) ? payloadBytes : ((sizeBytes - off) & ~size_t(15));
@@ -176,10 +179,16 @@ public:
                             regs[addr - 0x50] = load64(off);
                         else if (addr == 0x53 && !checkTrxDir(load64(off), off))
                             return;
+                        else if (addr == 0x22 && m_diagEnabled)
+                            noteScanmsk(load64(off), data, sizeBytes, off, tagLo, tagHi);
                     }
                 }
                 else
                 {
+                    uint32_t adMask = 0;
+                    for (uint32_t r = 0; r < nreg; ++r)
+                        if (((tagHi >> (r * 4)) & 0xf) == 0x0e)
+                            adMask |= (1u << r);
                     for (uint32_t loop = 0; loop < nloop && off + 16 <= sizeBytes; ++loop)
                     {
                         for (uint32_t r = 0; r < nreg && off + 16 <= sizeBytes; ++r, off += 16)
@@ -191,6 +200,8 @@ public:
                                     regs[addr - 0x50] = load64(off);
                                 else if (addr == 0x53 && !checkTrxDir(load64(off), off))
                                     return;
+                                else if (addr == 0x22 && m_diagEnabled)
+                                    noteScanmsk(load64(off), data, sizeBytes, off, tagLo, tagHi);
                             }
                         }
                     }
@@ -260,7 +271,7 @@ public:
         else if (segStart < sizeBytes)
             m_gpu.gif_transfer(1, data + segStart, sizeBytes - segStart);
         m_stats.gifPackets++;
-        if (m_profEnabled)
+        if (timeThis)
             m_profGifNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     }
 
@@ -271,6 +282,8 @@ public:
             return;
         if (regAddr >= 0x50 && regAddr <= 0x53)
             m_xferRegs[regAddr - 0x50] = value;
+        else if (regAddr == 0x22 && m_diagEnabled)
+            noteScanmsk(value, nullptr, 0, 0, 0, 0);
         m_gpu.write_register(ParallelGS::RegisterAddr(regAddr), value);
         if (regAddr == 0x53 && (value & 3) == 1)
         {
@@ -440,6 +453,8 @@ public:
 
     void onLatch() override
     {
+        const bool timeLatch = diagBattle();
+        const auto tl0 = timeLatch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool submitted = false;
         size_t consumeSlot = kReadbackSlots;
         {
@@ -484,6 +499,23 @@ public:
             // The scanout samples VRAM and requires pending GS work to be submitted.
             m_gpu.flush();
             auto scanout = m_gpu.vsync(info);
+            if (m_diagEnabled && (m_stats.latches == 100 || m_stats.latches == 2800 || m_stats.latches == 3100 ||
+                                  priv.smode2 != m_lastDiagSmode2 || priv.pmode != m_lastDiagPmode))
+            {
+                m_lastDiagSmode2 = priv.smode2;
+                m_lastDiagPmode = priv.pmode;
+                std::fprintf(stderr,
+                             "[edo-diag:gs] latch=%llu smode1=0x%llx smode2=0x%llx pmode=0x%llx dispfb1=0x%llx disp1=0x%llx dispfb2=0x%llx disp2=0x%llx scanout=%ux%u(intW=%u,interlaced=%d) scanmskWrites=%llu lastScanmsk=0x%llx\n",
+                             (unsigned long long)m_stats.latches,
+                             (unsigned long long)priv.smode1, (unsigned long long)priv.smode2,
+                             (unsigned long long)priv.pmode,
+                             (unsigned long long)priv.dispfb1, (unsigned long long)priv.display1,
+                             (unsigned long long)priv.dispfb2, (unsigned long long)priv.display2,
+                             scanout.image ? scanout.image->get_width() : 0u,
+                             scanout.image ? scanout.image->get_height() : 0u,
+                             scanout.internal_width, scanout.interlaced ? 1 : 0,
+                             (unsigned long long)m_diagScanmskWrites, (unsigned long long)m_diagLastScanmsk);
+            }
             if (scanout.image)
             {
                 if (++m_stats.scanoutImages == 1)
@@ -516,6 +548,8 @@ public:
                              (unsigned long long)m_stats.scanoutImages, (unsigned long long)m_stats.emptyScanouts,
                              (unsigned long long)m_stats.presentedFrames, (unsigned long long)m_stats.readbackFailures);
         }
+        if (timeLatch)
+            m_profLatchNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tl0).count(), std::memory_order_relaxed);
         // Espera da fence, downsample e publicação rodam fora de m_mutex para
         // não travar a GameThread durante o readback do scanout.
         if (consumeSlot < kReadbackSlots)
@@ -578,6 +612,8 @@ public:
 
     void finishReadback(size_t slotIdx)
     {
+        const bool timeRb = diagBattle();
+        const auto tr0 = timeRb ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto &slot = m_readbackRing[slotIdx];
         if (!slot.pending || !slot.buffer)
             return;
@@ -586,6 +622,9 @@ public:
             slot.fence->wait();
             slot.fence.reset();
         }
+        const auto tr1 = timeRb ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (timeRb)
+            m_profFenceNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(tr1 - tr0).count(), std::memory_order_relaxed);
         slot.pending = false;
 
         const auto *rgba = static_cast<const uint8_t *>(
@@ -733,8 +772,10 @@ public:
             m_presentWidth = outW;
             m_presentHeight = h;
         }
+        if (timeRb)
+            m_profCopyNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr1).count(), std::memory_order_relaxed);
         m_stats.presentedFrames++;
-        if (m_profEnabled)
+        if (m_profEnabled || (diagBattle()))
         {
             static auto lastT = std::chrono::steady_clock::now();
             static uint64_t lastPres = 0, lastGif = 0;
@@ -745,9 +786,12 @@ public:
                 const uint64_t dp = m_stats.presentedFrames - lastPres;
                 const uint64_t dg = m_stats.gifPackets - lastGif;
                 const uint64_t gifNs = m_profGifNs.exchange(0, std::memory_order_relaxed);
-                std::fprintf(stderr, "[DEBUG-prof:gs] fps=%.1f gif/s=%llu gif_ms=%.1f total_pres=%llu total_gif=%llu\n",
+                const uint64_t latchNs = m_profLatchNs.exchange(0, std::memory_order_relaxed);
+                const uint64_t fenceNs = m_profFenceNs.exchange(0, std::memory_order_relaxed);
+                const uint64_t copyNs = m_profCopyNs.exchange(0, std::memory_order_relaxed);
+                std::fprintf(stderr, "[DEBUG-prof:gs] fps=%.1f gif/s=%llu gif_ms=%.1f latch_ms=%.1f fence_ms=%.1f copy_ms=%.1f total_pres=%llu total_gif=%llu\n",
                              dp * 1000.0 / ms, (unsigned long long)(dg * 1000 / ms),
-                             gifNs / 1e6,
+                             gifNs / 1e6, latchNs / 1e6, fenceNs / 1e6, copyNs / 1e6,
                              (unsigned long long)m_stats.presentedFrames,
                              (unsigned long long)m_stats.gifPackets);
                 lastT = now;
@@ -820,7 +864,38 @@ private:
     bool m_fifoOracleReady = false;
     bool m_fifoTailLoaded = false;
     bool m_profEnabled = [] { const char *v = std::getenv("EDO_PROF_MATCH"); return v && *v && *v != '0'; }();
+    bool m_diagEnabled = [] { const char *v = std::getenv("EDO_DIAG_GS"); return v && *v && *v != '0'; }();
+    bool diagBattle() const { return m_diagEnabled && g_edoDiagBattleActive.load(std::memory_order_relaxed); }
     std::atomic<uint64_t> m_profGifNs{0};
+    std::atomic<uint64_t> m_profLatchNs{0};
+    std::atomic<uint64_t> m_profFenceNs{0};
+    std::atomic<uint64_t> m_profCopyNs{0};
+    uint64_t m_lastDiagSmode2 = ~0ull, m_lastDiagPmode = ~0ull;
+    uint64_t m_diagScanmskWrites = 0, m_diagLastScanmsk = 0;
+    void noteScanmsk(uint64_t v, const uint8_t *data, uint32_t sizeBytes, size_t atOff, uint64_t tagLo, uint64_t tagHi)
+    {
+        ++m_diagScanmskWrites;
+        m_diagLastScanmsk = v;
+        if (m_diagScanmskWrites <= 16)
+        {
+            std::fprintf(stderr, "[edo-diag:scanmsk] #%llu val=0x%llx latch=%llu pktSize=%u off=%zu tagLo=0x%llx tagHi=0x%llx\n",
+                         (unsigned long long)m_diagScanmskWrites, (unsigned long long)v,
+                         (unsigned long long)m_stats.latches, sizeBytes, atOff,
+                         (unsigned long long)tagLo, (unsigned long long)tagHi);
+            if (data && sizeBytes > 0)
+            {
+                const size_t n = std::min<size_t>(sizeBytes, 128);
+                std::fprintf(stderr, "[edo-diag:scanmsk] pkt[0..%zu]:", n);
+                for (size_t k = 0; k < n; k += 4)
+                {
+                    uint32_t w;
+                    std::memcpy(&w, data + k, 4);
+                    std::fprintf(stderr, " %08X", w);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
 };
 ShadowSink *g_sink = nullptr;
 } // namespace
