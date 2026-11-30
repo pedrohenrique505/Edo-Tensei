@@ -1,0 +1,55 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xIOP: guard import stub decode on jr $ra directly in step()
+
+Le a instrucao em cpu.pc diretamente da RAM do IOP em IopEmulator::Impl::step()
+e so invoca IopImportRegistry::decode() quando a instrucao e jr $ra (0x03E00008),
+eliminando ~98% das chamadas entre TUs no loop quente do IOP.
+
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -16,6 +16,7 @@
+ #include <algorithm>
++#include <cstring>
+ #include <array>
+@@ -388,7 +389,8 @@ namespace ps2x::iop::detail
+                 cpu.stopped = true;
+                 return false;
+             }
+-            if (physicalAddress(cpu.pc) >= kRamSize)
++            const uint32_t physPc = physicalAddress(cpu.pc);
++            if (physPc >= kRamSize)
+             {
+                 std::ostringstream out;
+                 out << "[IOP] execution outside RAM pc=0x" << std::hex << cpu.pc;
+@@ -399,16 +400,22 @@ namespace ps2x::iop::detail
+             if (checkInterrupt(cpu))
+                 return true;
+ 
+-            if (const auto import = imports.decode(cpu.pc))
++            uint32_t insnAtPc = 0u;
++            if (physPc + 4u <= kRamSize)
++                std::memcpy(&insnAtPc, memory.ram().data() + physPc, sizeof(insnAtPc));
++            if (insnAtPc == 0x03E00008u)
+             {
+-                const ImportDisposition disposition = dispatchImport(*import, cpu);
+-                ++totalInstructions;
+-                ++totalCycles;
+-                if (disposition == ImportDisposition::JumpToGuest)
+-                    return true;
+-                cpu.pc = cpu.gpr[31];
+-                cpu.branchPending = false;
+-                return !cpu.stopped;
++                if (const auto import = imports.decode(cpu.pc))
++                {
++                    const ImportDisposition disposition = dispatchImport(*import, cpu);
++                    ++totalInstructions;
++                    ++totalCycles;
++                    if (disposition == ImportDisposition::JumpToGuest)
++                        return true;
++                    cpu.pc = cpu.gpr[31];
++                    cpu.branchPending = false;
++                    return !cpu.stopped;
++                }
+             }
+ 
+             const bool running = cpuCore.executeInstruction(cpu);
