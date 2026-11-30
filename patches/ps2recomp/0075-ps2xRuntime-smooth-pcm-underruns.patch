@@ -1,0 +1,149 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: suavizar underrun do stream PCM
+
+Com a emulacao abaixo da velocidade real o ring de PCM esvazia e o callback
+preenchia o resto com zeros no meio da onda (estalos). Agora faz fade-out do
+ultimo sample, espera o ring voltar a PS2X_AUDIO_RESUME_MS (40 ms) e retoma
+com fade-in. PS2X_AUDIO_DEBUG=1 imprime taxa entregue, nivel do ring e underruns.
+
+--- a/ps2xRuntime/src/lib/ps2_audio.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio.cpp
+@@ -3,6 +3,9 @@
+ #include "ps2_host_backend.h"
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -92,6 +95,48 @@
+ 
+     static std::atomic<Impl *> s_activeStream;
+ 
++    // Underrun smoothing. Guest audio is mixed at emulated speed, so whenever the
++    // emulation runs below real time the ring runs dry. Filling the gap with
++    // zeros mid-waveform produces a click per callback (audible crackling).
++    // Instead, fade the last sample out, wait until the ring holds
++    // the resume threshold again and fade back in: few short gaps instead of clicks.
++    static constexpr size_t kFadeFrames = 96u;    // 2 ms @ 48 kHz
++    static size_t resumeFrames()
++    {
++        // PS2X_AUDIO_RESUME_MS: buffer refilled before resuming (default 40 ms).
++        static const size_t frames = []
++        {
++            const char *v = std::getenv("PS2X_AUDIO_RESUME_MS");
++            const long ms = v ? std::strtol(v, nullptr, 10) : 40;
++            return static_cast<size_t>(std::clamp(ms, 5L, 150L)) * 48u;
++        }();
++        return frames;
++    }
++    bool pcmStarving = true;
++    size_t pcmFadeInLeft = 0u;
++    size_t pcmFadeOutPos = kFadeFrames;
++    int16_t pcmLast[2]{0, 0};
++    std::atomic<uint64_t> pcmUnderruns{0};
++
++    void writeFadeOut(int16_t *dst, size_t frames)
++    {
++        for (size_t f = 0; f < frames; ++f)
++        {
++            if (pcmFadeOutPos < kFadeFrames)
++            {
++                const int32_t gain = static_cast<int32_t>(kFadeFrames - 1u - pcmFadeOutPos);
++                dst[f * 2u] = static_cast<int16_t>(pcmLast[0] * gain / static_cast<int32_t>(kFadeFrames));
++                dst[f * 2u + 1u] = static_cast<int16_t>(pcmLast[1] * gain / static_cast<int32_t>(kFadeFrames));
++                ++pcmFadeOutPos;
++            }
++            else
++            {
++                dst[f * 2u] = 0;
++                dst[f * 2u + 1u] = 0;
++            }
++        }
++    }
++
+     static void pcmStreamCallback(void *bufferData, unsigned int frames)
+     {
+         int16_t *dst = static_cast<int16_t *>(bufferData);
+@@ -105,7 +150,18 @@
+         }
+ 
+         std::lock_guard<std::mutex> lock(impl->pcmMutex);
+-        const size_t available = std::min(wantedSamples, impl->pcmCount);
++        if (impl->pcmStarving)
++        {
++            if (impl->pcmCount < resumeFrames() * 2u)
++            {
++                impl->writeFadeOut(dst, frames);
++                return;
++            }
++            impl->pcmStarving = false;
++            impl->pcmFadeInLeft = kFadeFrames;
++        }
++
++        const size_t available = std::min(wantedSamples, impl->pcmCount) & ~size_t(1);
+         const size_t firstPart = std::min(available, kPcmRingSamples - impl->pcmRead);
+         if (firstPart != 0u)
+             std::memcpy(dst, impl->pcmRing.data() + impl->pcmRead, firstPart * sizeof(int16_t));
+@@ -113,8 +169,26 @@
+             std::memcpy(dst + firstPart, impl->pcmRing.data(), (available - firstPart) * sizeof(int16_t));
+         impl->pcmRead = (impl->pcmRead + available) % kPcmRingSamples;
+         impl->pcmCount -= available;
++
++        const size_t availFrames = available / 2u;
++        for (size_t f = 0; f < availFrames && impl->pcmFadeInLeft > 0u; ++f, --impl->pcmFadeInLeft)
++        {
++            const int32_t gain = static_cast<int32_t>(kFadeFrames - impl->pcmFadeInLeft);
++            dst[f * 2u] = static_cast<int16_t>(dst[f * 2u] * gain / static_cast<int32_t>(kFadeFrames));
++            dst[f * 2u + 1u] = static_cast<int16_t>(dst[f * 2u + 1u] * gain / static_cast<int32_t>(kFadeFrames));
++        }
++        if (availFrames != 0u)
++        {
++            impl->pcmLast[0] = dst[(availFrames - 1u) * 2u];
++            impl->pcmLast[1] = dst[(availFrames - 1u) * 2u + 1u];
++        }
+         if (available < wantedSamples)
+-            std::memset(dst + available, 0, (wantedSamples - available) * sizeof(int16_t));
++        {
++            impl->pcmStarving = true;
++            impl->pcmFadeOutPos = 0u;
++            impl->pcmUnderruns.fetch_add(1u, std::memory_order_relaxed);
++            impl->writeFadeOut(dst + available, frames - availFrames);
++        }
+     }
+ 
+     void startPcmStream()
+@@ -143,6 +217,9 @@
+         std::lock_guard<std::mutex> lock(pcmMutex);
+         pcmRead = 0u;
+         pcmCount = 0u;
++        pcmStarving = true;
++        pcmFadeInLeft = 0u;
++        pcmFadeOutPos = kFadeFrames;
+     }
+ #endif
+ };
+@@ -447,5 +524,21 @@
+     if (samples > firstPart)
+         std::memcpy(m_impl->pcmRing.data(), src + firstPart, (samples - firstPart) * sizeof(int16_t));
+     m_impl->pcmCount += samples;
++    static const bool audioDebug = std::getenv("PS2X_AUDIO_DEBUG") != nullptr;
++    if (audioDebug)
++    {
++        static auto last = std::chrono::steady_clock::now();
++        static uint64_t pushed = 0u;
++        pushed += frameCount;
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last >= std::chrono::seconds(1))
++        {
++            std::fprintf(stderr, "[audio] pushed_fps=%llu ring_ms=%.1f underruns=%llu\n",
++                         (unsigned long long)pushed, m_impl->pcmCount / 2.0 / 48.0,
++                         (unsigned long long)m_impl->pcmUnderruns.load(std::memory_order_relaxed));
++            pushed = 0u;
++            last = now;
++        }
++    }
+ #endif
+ }
