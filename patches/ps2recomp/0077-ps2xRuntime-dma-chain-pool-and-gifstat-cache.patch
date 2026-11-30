@@ -1,0 +1,121 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: reciclar buffers de cadeia DMA e cachear GIF_STAT
+
+Cada DMA em modo chain alocava 256 KiB (mmap/munmap pela glibc); os buffers
+agora voltam para um pool. advanceEeTimers fazia find(GIF_STAT) no
+unordered_map a cada accountCycles (~11% da GameThread); a referencia fica
+cacheada ate initialize() limpar o mapa.
+
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -8,10 +8,49 @@
+ #include <stdexcept>
+ #include <algorithm>
+ #include <string>
++#include <mutex>
+ #include <vector>
+ 
+ namespace
+ {
++    // DMA chain buffers used to be allocated per transfer with a 256 KiB
++    // reserve, which glibc serves with mmap/munmap (plus page faults) on every
++    // DMA start. Recycle them instead.
++    // advanceEeTimers runs on every EeScheduler::accountCycles; a hash lookup of
++    // GIF_STAT there cost ~11% of the GameThread. unordered_map references stay
++    // valid across rehashes, so cache the entry until initialize() clears the map.
++    const void *g_gifStatOwner = nullptr;
++    uint32_t *g_gifStatEntry = nullptr;
++
++    std::mutex g_chainPoolMutex;
++    std::vector<std::vector<uint8_t>> g_chainPool;
++
++    std::vector<uint8_t> acquireChainBuffer()
++    {
++        std::lock_guard<std::mutex> lock(g_chainPoolMutex);
++        if (g_chainPool.empty())
++        {
++            std::vector<uint8_t> buffer;
++            buffer.reserve(256u * 1024u);
++            return buffer;
++        }
++        std::vector<uint8_t> buffer = std::move(g_chainPool.back());
++        g_chainPool.pop_back();
++        buffer.clear();
++        return buffer;
++    }
++
++    template <typename Transfers>
++    void recycleChainBuffers(Transfers &transfers)
++    {
++        std::lock_guard<std::mutex> lock(g_chainPoolMutex);
++        for (auto &transfer : transfers)
++        {
++            if (transfer.chainData.capacity() != 0u && g_chainPool.size() < 16u)
++                g_chainPool.push_back(std::move(transfer.chainData));
++        }
++    }
++
+     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+     {
+         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
+@@ -355,6 +394,8 @@
+ 
+         // Initialize I/O registers
+         m_ioRegisters.clear();
++        g_gifStatOwner = nullptr;
++        g_gifStatEntry = nullptr;
+         // The kernel leaves the DMAC enabled (D_CTRL.DMAE) before the ELF runs.
+         // Games that read-modify-write D_CTRL without setting DMAE themselves
+         // would otherwise turn the whole DMAC off.
+@@ -417,9 +458,14 @@
+ 
+     constexpr uint32_t kGifStat = 0x10003020u;
+     constexpr uint32_t kGifFqcMask = 0x1F000000u;
+-    auto gifStatIt = m_ioRegisters.find(kGifStat);
+-    if (gifStatIt != m_ioRegisters.end())
+-        gifStatIt->second &= ~kGifFqcMask;
++    if (g_gifStatOwner != this || g_gifStatEntry == nullptr)
++    {
++        auto gifStatIt = m_ioRegisters.find(kGifStat);
++        g_gifStatOwner = this;
++        g_gifStatEntry = gifStatIt != m_ioRegisters.end() ? &gifStatIt->second : nullptr;
++    }
++    if (g_gifStatEntry != nullptr)
++        *g_gifStatEntry &= ~kGifFqcMask;
+ 
+     uint32_t interruptMask = 0u;
+     for (size_t index = 0; index < m_eeTimers.size(); ++index)
+@@ -1350,8 +1396,7 @@
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+                     const int kMaxChainTags = 65536;
+-                    std::vector<uint8_t> chainBuf;
+-                    chainBuf.reserve(256u * 1024u);
++                    std::vector<uint8_t> chainBuf = acquireChainBuffer();
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1754,6 +1799,7 @@
+             }
+         }
+     }
++    recycleChainBuffers(m_pendingGifTransfers);
+     m_pendingGifTransfers.clear();
+ 
+     const bool hadVif0 = !m_pendingVif0Transfers.empty();
+@@ -1812,6 +1858,7 @@
+             }
+         }
+     }
++    recycleChainBuffers(m_pendingVif0Transfers);
+     m_pendingVif0Transfers.clear();
+ 
+     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+@@ -1870,6 +1917,7 @@
+             }
+         }
+     }
++    recycleChainBuffers(m_pendingVif1Transfers);
+     m_pendingVif1Transfers.clear();
+ 
+     if (m_gifArbiter)
