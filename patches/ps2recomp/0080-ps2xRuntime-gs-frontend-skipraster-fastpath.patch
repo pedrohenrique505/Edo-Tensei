@@ -1,0 +1,165 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: gate gsfe battle profiling on EDO_DIAG_GS and add skipRaster fast-path
+
+Restringe a medicao de steady_clock em GS::processGIFPacket e
+GS::processNativePackedGIFPacket a EDO_DIAG_GS=1, e adiciona um caminho rapido
+quando o sink GPU dispensa rasterizacao CPU (skipCpuRaster()), pulando tags
+PACKED sem A+D via SWAR e evitando gravacao de historico de debug e atomics por
+GIFtag.
+
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -41,6 +41,23 @@ namespace
+         return v;
+     }
+ 
++    static inline bool isSkipRasterControlReg(uint8_t addr) noexcept
++    {
++        return (addr >= 0x50u && addr <= 0x54u) ||
++               (addr >= 0x60u && addr <= 0x62u) ||
++               addr == 0x40u || addr == 0x41u ||
++               addr == 0x4Cu || addr == 0x4Du;
++    }
++
++    static inline bool gsDiagEnvEnabled() noexcept
++    {
++        static const bool enabled = [] {
++            const char *v = std::getenv("EDO_DIAG_GS");
++            return v && *v && *v != '0';
++        }();
++        return enabled;
++    }
++
+     struct PackedGifPacketTag
+     {
+         uint64_t lo = 0u;
+@@ -700,7 +717,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+ 
+-    const bool diagBattle = g_edoDiagBattleActive.load(std::memory_order_relaxed);
++    const bool diagBattle = gsDiagEnvEnabled() && g_edoDiagBattleActive.load(std::memory_order_relaxed);
+     const auto tGsStart = diagBattle ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     gscapture::Event capture(1, data, sizeBytes);
+     if (m_gifSink)
+@@ -727,6 +744,80 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+         }
+     } gsCpuTimer{diagBattle, tGsStart, tAfterSink};
+     const bool skipRaster = (m_gifSink && m_gifSink->skipCpuRaster());
++    if (skipRaster)
++    {
++        uint32_t off = 0u;
++        while (off + 16u <= sizeBytes)
++        {
++            const uint64_t tagLo = loadLE64(data + off);
++            const uint64_t tagHi = loadLE64(data + off + 8u);
++            off += 16u;
++            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
++            const uint8_t flg = static_cast<uint8_t>((tagLo >> 58u) & 0x3u);
++            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60u) & 0xFu);
++            if (nreg == 0u)
++                nreg = 16u;
++            if (flg == GIF_FMT_PACKED)
++            {
++                const uint64_t regMask = (nreg == 16u) ? ~0ull : ((1ull << (nreg * 4u)) - 1ull);
++                const uint64_t adXor = (tagHi ^ 0xEEEEEEEEEEEEEEEEull) | ~regMask;
++                const bool hasAd = (((adXor - 0x1111111111111111ull) & ~adXor & 0x8888888888888888ull) != 0ull);
++                if (!hasAd)
++                {
++                    const uint64_t payloadBytes = static_cast<uint64_t>(nloop) * nreg * 16ull;
++                    if (payloadBytes > sizeBytes - off)
++                        return;
++                    off += static_cast<uint32_t>(payloadBytes);
++                    continue;
++                }
++                if (nreg == 1u)
++                {
++                    for (uint32_t i = 0u; i < nloop && off + 16u <= sizeBytes; ++i, off += 16u)
++                    {
++                        const uint8_t addr = static_cast<uint8_t>(loadLE64(data + off + 8u) & 0xFFu);
++                        if (isSkipRasterControlReg(addr))
++                            writeRegisterUnlocked(addr, loadLE64(data + off));
++                    }
++                }
++                else
++                {
++                    uint32_t adMask = 0u;
++                    for (uint32_t r = 0u; r < nreg; ++r)
++                        if (((tagHi >> (r * 4u)) & 0xFu) == 0x0Eu)
++                            adMask |= (1u << r);
++                    for (uint32_t loop = 0u; loop < nloop && off + 16u <= sizeBytes; ++loop)
++                    {
++                        for (uint32_t r = 0u; r < nreg && off + 16u <= sizeBytes; ++r, off += 16u)
++                        {
++                            if ((adMask >> r) & 1u)
++                            {
++                                const uint8_t addr = static_cast<uint8_t>(loadLE64(data + off + 8u) & 0xFFu);
++                                if (isSkipRasterControlReg(addr))
++                                    writeRegisterUnlocked(addr, loadLE64(data + off));
++                            }
++                        }
++                    }
++                }
++            }
++            else if (flg == GIF_FMT_REGLIST)
++            {
++                const uint64_t count = static_cast<uint64_t>(nloop) * nreg;
++                const uint64_t payloadBytes = ((count + 1ull) & ~1ull) * 8ull;
++                if (payloadBytes > sizeBytes - off)
++                    return;
++                off += static_cast<uint32_t>(payloadBytes);
++            }
++            else
++            {
++                uint32_t imageBytes = nloop * 16u;
++                if (imageBytes > sizeBytes - off)
++                    imageBytes = sizeBytes - off;
++                processImageData(data + off, imageBytes);
++                off += imageBytes;
++            }
++        }
++        return;
++    }
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+ 
+@@ -855,7 +946,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     if (!validatePackedGifPacket(data, sizeBytes))
+         return false;
+ 
+-    const bool diagBattle = g_edoDiagBattleActive.load(std::memory_order_relaxed);
++    const bool diagBattle = gsDiagEnvEnabled() && g_edoDiagBattleActive.load(std::memory_order_relaxed);
+     const auto tGsStart = diagBattle ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     gscapture::Event capture(1, data, sizeBytes);
+     if (m_gifSink)
+@@ -882,6 +973,30 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+         }
+     } gsCpuTimer{diagBattle, tGsStart, tAfterSink};
+     const bool skipRaster = (m_gifSink && m_gifSink->skipCpuRaster());
++    if (skipRaster)
++    {
++        return visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
++                                    {
++            const uint64_t regMask = (tag.nreg == 16u) ? ~0ull : ((1ull << (tag.nreg * 4u)) - 1ull);
++            const uint64_t adXor = (tag.hi ^ 0xEEEEEEEEEEEEEEEEull) | ~regMask;
++            const bool hasAd = (((adXor - 0x1111111111111111ull) & ~adXor & 0x8888888888888888ull) != 0ull);
++            if (!hasAd)
++                return true;
++            uint32_t offset = tag.payloadOffset;
++            for (uint32_t loop = 0u; loop < tag.nloop; ++loop)
++            {
++                for (uint32_t r = 0u; r < tag.nreg; ++r, offset += 16u)
++                {
++                    if (tag.regs[r] == 0x0Eu)
++                    {
++                        const uint8_t addr = static_cast<uint8_t>(loadLE64(data + offset + 8u) & 0xFFu);
++                        if (isSkipRasterControlReg(addr))
++                            writeRegisterUnlocked(addr, loadLE64(data + offset));
++                    }
++                }
++            }
++            return true; });
++    }
+     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
+                                                 {
+         m_curQ = 1.0f;
