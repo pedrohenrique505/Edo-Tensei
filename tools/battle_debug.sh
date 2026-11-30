@@ -34,6 +34,7 @@ Opcoes (replay / run):
   --snapshot-frame N           Captura snapshot de memoria/structs exatamente no frame N
   --watch ADDR:SIZE[,...]      Enderecos extras de RDRAM para incluir no snapshot (ex: 0x00617EF0:0x40)
   --pad FILE                   Arquivo de captura de controle para replay
+  --pad-clock vsync|wall       Relogio do replay/gravacao do pad (padrao vsync: deterministico, tick/60 s)
   --no-math                    Desativa o comparador diferencial de matematica (Guest vs Host)
   --host-math                  Modo A/B: substitui retornos soft-float double divergentes pelo host
   --break                      Pausa a luta automaticamente na primeira anomalia (modo interativo)
@@ -60,7 +61,8 @@ case "$cmd" in
         max_frames=0
         snapshot_frame=0
         watch_mem=""
-        pad_file="$ROOT/.cache/luta-livre/pad.txt"
+        pad_file="$ROOT/.cache/fps-user/pad.txt"
+        pad_clock="${DRA2_PAD_CLOCK:-vsync}"
         math_check=1
         host_math=0
         break_on_anom=0
@@ -79,6 +81,7 @@ case "$cmd" in
                 --snapshot-frame) snapshot_frame="$2"; shift 2 ;;
                 --watch) watch_mem="$2"; shift 2 ;;
                 --pad) pad_file="$2"; shift 2 ;;
+                --pad-clock) pad_clock="$2"; shift 2 ;;
                 --no-math) math_check=0; shift ;;
                 --host-math) host_math=1; shift ;;
                 --break) break_on_anom=1; shift ;;
@@ -101,6 +104,7 @@ case "$cmd" in
         rm -f -- "$report_path" "$jsonl_path" "$snapshot_path"
 
         export EDO_BATTLE_DEBUG=1
+        if [[ "$pad_clock" == vsync ]]; then export DRA2_PAD_CLOCK=vsync; else unset DRA2_PAD_CLOCK || true; fi
         export EDO_BATTLE_DUMP="$report_path"
         export EDO_BATTLE_JSONL="$jsonl_path"
         export EDO_BATTLE_SNAPSHOT="$snapshot_path"

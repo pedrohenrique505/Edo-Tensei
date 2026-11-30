@@ -1,0 +1,63 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: relogio de VBlank para gravar/reproduzir pad
+
+DRA2_PAD_CLOCK=vsync usa o tick do VBlank (/60) como relogio do trace de pad,
+tornando o replay deterministico e independente da velocidade do host.
+
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -4,8 +4,13 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <atomic>
+ #include <vector>
+ 
++// Incremented by EeScheduler on every VBlankStart. DRA2_PAD_CLOCK=vsync uses it
++// as the pad trace clock (tick / 60 s) so replays do not depend on host speed.
++std::atomic<uint64_t> g_ps2PadVsyncTick{0};
++
+ namespace
+ {
+     constexpr uint8_t kPadAnalogMarker = 0x73;
+@@ -36,6 +41,12 @@
+         size_t next = 0;
+         unsigned last[5] = { 65536, 0, 0, 0, 0 };
+         bool replay = false;
++        bool vsyncClock = [] { const char *v = std::getenv("DRA2_PAD_CLOCK"); return v && std::strcmp(v, "vsync") == 0; }();
++        double now() const {
++            if (vsyncClock)
++                return static_cast<double>(g_ps2PadVsyncTick.load(std::memory_order_relaxed)) / 60.0;
++            return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        }
+         PadTrace() {
+             if (const char *path = std::getenv("DRA2_PAD_REPLAY")) {
+                 replay = true;
+@@ -52,7 +63,7 @@
+         }
+         void apply(uint8_t *data) {
+             if (!replay && !out) return;
+-            double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++            double t = now();
+             if (replay) {
+                 while (next + 1 < events.size() && events[next + 1].time <= t) ++next;
+                 const auto &e = events[next];
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -10,6 +10,8 @@
+ #include <limits>
+ #include <stdexcept>
+ 
++extern std::atomic<uint64_t> g_ps2PadVsyncTick;
++
+ namespace
+ {
+     constexpr int KE_OK = 0;
+@@ -1945,6 +1947,7 @@
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        g_ps2PadVsyncTick.fetch_add(1u, std::memory_order_relaxed);
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+         {
