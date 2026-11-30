@@ -1302,3 +1302,6 @@ namespace
 }
 
 PS2_REGISTER_GAME_OVERRIDE("Naruto Shippuden: Ultimate Ninja 5 (PAL)", "SLES_556.05", kEntry, kElfCrc32, apply);
+
+// Executor nativo dos microprogramas VU0 (compilação rápida em TU separado do vu1_recompiled.cpp).
+#include "edo_vu0_native.inc"

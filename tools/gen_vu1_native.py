@@ -440,7 +440,7 @@ def emit_upper(hi: int, lines: list, need_mac: bool) -> bool:
             return True
     return False
 
-def emit_lower(pc: int, lo: int, lines: list) -> bool:
+def emit_lower(pc: int, lo: int, lines: list, pc_mask: int = 0x3FF8) -> bool:
     if lo == 0x8000033C or lo == 0:
         return True
     top = (lo >> 25) & 0x7F
@@ -513,33 +513,33 @@ def emit_lower(pc: int, lo: int, lines: list) -> bool:
             lines.append(f"    vi[{vit}] = (int32_t)(int16_t)(macReg & (uint32_t)(uint16_t)vi[{vis}]);")
         return True
     if top == 0x20:  # B
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         lines.append(f"    branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u;")
         return True
     if top == 0x21:  # BAL
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         ret_addr = ((pc + 16) // 8) & 0xFFFF
         if vit != 0:
             lines.append(f"    vi[{vit}] = {ret_addr};")
         lines.append(f"    branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u;")
         return True
     if top == 0x24:  # JR
-        lines.append(f"    branchPending = true; branchDelay = 1; branchTarget = ((uint32_t)(uint16_t)readBranchVi({vis}) * 8u) & 0x3FF8u;")
+        lines.append(f"    branchPending = true; branchDelay = 1; branchTarget = ((uint32_t)(uint16_t)readBranchVi({vis}) * 8u) & 0x{pc_mask:04X}u;")
         return True
     if top == 0x28:  # IBEQ
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         lines.append(f"    if ((int16_t)readBranchVi({vis}) == (int16_t)readBranchVi({vit})) {{ branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u; }}")
         return True
     if top == 0x29:  # IBNE
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         lines.append(f"    if ((int16_t)readBranchVi({vis}) != (int16_t)readBranchVi({vit})) {{ branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u; }}")
         return True
     if top == 0x2C:  # IBLTZ
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         lines.append(f"    if ((int16_t)readBranchVi({vis}) < 0) {{ branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u; }}")
         return True
     if top == 0x2F:  # IBGEZ
-        tgt = (pc + 8 + im11 * 8) & 0x3FF8
+        tgt = (pc + 8 + im11 * 8) & pc_mask
         lines.append(f"    if ((int16_t)readBranchVi({vis}) >= 0) {{ branchPending = true; branchDelay = 1; branchTarget = 0x{tgt:04X}u; }}")
         return True
     if top == 0x40:
@@ -649,6 +649,7 @@ def emit_lower(pc: int, lo: int, lines: list) -> bool:
     return False
 
 def gen_program(name: str, h64: int, data: bytes) -> str:
+    pc_mask = len(data) - 8
     pairs = []
     for i in range(0, len(data), 8):
         lo, hi = struct.unpack_from("<II", data, i)
@@ -677,7 +678,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
             top = (lo >> 25) & 0x7F
             if top in (0x20, 0x21, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F):
                 has_branch[i] = True
-                tgt = (i * 8 + 8 + imm11(lo) * 8) & 0x3FF8
+                tgt = (i * 8 + 8 + imm11(lo) * 8) & pc_mask
                 if tgt in valid_pc_set:
                     branch_targets.add(tgt)
                     direct_branch_tgt[i] = tgt
@@ -692,11 +693,13 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
                 vis = (lo >> 11) & 0xF
                 if vis == 0:
                     imm15 = ((lo >> 10) & 0x7800) | (lo & 0x7FF)
-                    tgt = (imm15 * 8) & 0x3FF8
+                    tgt = (imm15 * 8) & pc_mask
                     if tgt in valid_pc_set:
                         jr_extra_targets.add(tgt)
     if has_jr:
         branch_targets |= (entry_labels | jr_extra_targets) & valid_pc_set
+    if len(data) <= 4096:
+        entry_labels |= valid_pc_set
     all_labels = (entry_labels | branch_targets) & valid_pc_set
     all_labels_sorted = sorted(all_labels)
     branch_targets_sorted = sorted(branch_targets)
@@ -731,7 +734,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
                         pair_needs_mac[k] = True
                         pair_needs_cyc[k] = True
                 else:
-                    tgt_idx = ((i * 8 + 8 + imm11(lo) * 8) & 0x3FF8) // 8
+                    tgt_idx = ((i * 8 + 8 + imm11(lo) * 8) & pc_mask) // 8
                     if tgt_idx < len(pairs) and any(pair_needs_mac[t] for t in range(tgt_idx, min(len(pairs), tgt_idx + 6))):
                         for k in range(max(0, i - 6), min(len(pairs), i + 2)):
                             pair_needs_mac[k] = True
@@ -742,48 +745,56 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
         if (i + 1 < len(pairs) and is_vi_branch[i + 1]) or (i > 0 and has_branch[i - 1]):
             pair_needs_vi_bak[i] = True
     has_fmand = bool(flag_readers)
+    has_cyc = any(pair_needs_cyc)
+    HOT_O2_HASHES = {
+        0x191404B8803C1AF0, 0x64FAA6A81F772AF0,
+        0x76548714FC26FB7A, 0x66629E92A369CB7A,
+        0xF0EACBC321EC9DFC, 0x158B4A025D8C6DFC,
+        0xCAF5A9A4CBD538BA, 0x03CB84BF2160F87A,
+    }
+    opt_attr = '"O2", "no-gcse", "no-tree-pre"' if h64 in HOT_O2_HASHES else '"O1"'
 
     out = []
-    out.append(f"__attribute__((optimize(\"O2\", \"no-gcse\", \"no-tree-pre\"))) static bool run_{name}(VU1State &st, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {{")
-    out.append("  uint32_t pc = st.pc & 0x3FF8u;")
+    out.append(f"__attribute__((optimize({opt_attr}))) static bool run_{name}(VU1State &st, uint8_t * __restrict vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {{")
+    out.append(f"  uint32_t pc = st.pc & 0x{pc_mask:04X}u;")
     out.append("  switch (pc) {")
     for pc in all_labels_sorted:
         out.append(f"  case 0x{pc:04X}u: break;")
     out.append("  default: return false;")
     out.append("  }")
     out.append("  const uint32_t dataMask = dataSize - 1u;")
-    out.append("  float vf[32][4];")
-    out.append("  std::memcpy(vf, st.vf, sizeof(vf));")
-    out.append("  float acc[4] = {st.acc[0], st.acc[1], st.acc[2], st.acc[3]};")
-    out.append("  int32_t vi[16];")
-    out.append("  std::memcpy(vi, st.vi, sizeof(vi));")
+    out.append("  float (* __restrict vf)[4] = st.vf;")
+    out.append("  float * __restrict acc = st.acc;")
+    out.append("  int32_t * __restrict vi = st.vi;")
     out.append("  float q = st.q, p = st.p, ireg = st.i;")
     out.append("  uint32_t macReg = st.mac;")
     out.append("  uint32_t statusReg = st.status;")
     out.append("  uint32_t cyc = 0u;")
-    out.append("  uint32_t vfReady[32][4]{};")
+    if has_cyc:
+        out.append("  uint32_t vfReady[32][4]{};")
     out.append("  bool qPending = false; float qVal = 0.0f; uint32_t qReady = 0u;")
     out.append("  bool pPending = false; float pVal = 0.0f; uint32_t pReady = 0u;")
-    out.append("  struct MacSlot { uint32_t mac; uint32_t status; uint32_t ready; uint32_t issue; bool isFsset; bool writesStatus; };")
-    out.append("  MacSlot macPipe[8]; uint32_t macHead = 0u; uint32_t macMask = 0u;")
-    out.append("  auto commitMac = [&](uint32_t c) noexcept {")
-    out.append("    if (!macMask) return;")
-    out.append("    for (uint32_t k = 0; k < 8u; ++k) {")
-    out.append("      uint32_t idx = (macHead + k) & 7u;")
-    out.append("      if ((macMask & (1u << idx)) && macPipe[idx].ready <= c) {")
-    out.append("        if (macPipe[idx].isFsset) { statusReg = (statusReg & 0x3Fu) | macPipe[idx].status; }")
-    out.append("        else { macReg = macPipe[idx].mac; if (macPipe[idx].writesStatus) { uint32_t s = ((macReg & 0xFu) ? 1u : 0u) | ((macReg & 0xF0u) ? 2u : 0u) | ((macReg & 0xF00u) ? 4u : 0u) | ((macReg & 0xF000u) ? 8u : 0u); statusReg = (statusReg & 0xFC0u) | s | (s << 6); } }")
-    out.append("        macMask &= ~(1u << idx);")
-    out.append("      }")
-    out.append("    }")
-    out.append("  };")
-    out.append("  auto pushMac = [&](uint32_t m, uint32_t r) noexcept {")
-    out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {m, 0u, r, cyc, false, true}; macMask |= (1u << idx); ++macHead;")
-    out.append("  };")
-    out.append("  auto pushFsset = [&](uint32_t s, uint32_t r) noexcept {")
-    out.append("    if (macMask) { for (uint32_t k = 0; k < 8u; ++k) { if ((macMask & (1u << k)) && macPipe[k].issue == cyc) macPipe[k].writesStatus = false; } }")
-    out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {0u, s, r, cyc, true, false}; macMask |= (1u << idx); ++macHead;")
-    out.append("  };")
+    if has_fmand:
+        out.append("  struct MacSlot { uint32_t mac; uint32_t status; uint32_t ready; uint32_t issue; bool isFsset; bool writesStatus; };")
+        out.append("  MacSlot macPipe[8]; uint32_t macHead = 0u; uint32_t macMask = 0u;")
+        out.append("  auto commitMac = [&](uint32_t c) noexcept {")
+        out.append("    if (!macMask) return;")
+        out.append("    for (uint32_t k = 0; k < 8u; ++k) {")
+        out.append("      uint32_t idx = (macHead + k) & 7u;")
+        out.append("      if ((macMask & (1u << idx)) && macPipe[idx].ready <= c) {")
+        out.append("        if (macPipe[idx].isFsset) { statusReg = (statusReg & 0x3Fu) | macPipe[idx].status; }")
+        out.append("        else { macReg = macPipe[idx].mac; if (macPipe[idx].writesStatus) { uint32_t s = ((macReg & 0xFu) ? 1u : 0u) | ((macReg & 0xF0u) ? 2u : 0u) | ((macReg & 0xF00u) ? 4u : 0u) | ((macReg & 0xF000u) ? 8u : 0u); statusReg = (statusReg & 0xFC0u) | s | (s << 6); } }")
+        out.append("        macMask &= ~(1u << idx);")
+        out.append("      }")
+        out.append("    }")
+        out.append("  };")
+        out.append("  auto pushMac = [&](uint32_t m, uint32_t r) noexcept {")
+        out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {m, 0u, r, cyc, false, true}; macMask |= (1u << idx); ++macHead;")
+        out.append("  };")
+        out.append("  auto pushFsset = [&](uint32_t s, uint32_t r) noexcept {")
+        out.append("    if (macMask) { for (uint32_t k = 0; k < 8u; ++k) { if ((macMask & (1u << k)) && macPipe[k].issue == cyc) macPipe[k].writesStatus = false; } }")
+        out.append("    uint32_t idx = macHead & 7u; macPipe[idx] = {0u, s, r, cyc, true, false}; macMask |= (1u << idx); ++macHead;")
+        out.append("  };")
     out.append("  bool branchPending = false; int branchDelay = 0; uint32_t branchTarget = 0u;")
     out.append("  bool ebit = false;")
     out.append("  bool xgkickPending = false; uint32_t xgkickAddr = 0u;")
@@ -858,14 +869,14 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
             if not emit_upper(hi, out, need_mac_here):
                 raise RuntimeError(f"Unsupported upper op 0x{hi:08X} at pc=0x{pc:04X}")
             out.append(f"    std::memcpy(upVf, vf[{shadow_reg}], 16); std::memcpy(vf[{shadow_reg}], oldVf, 16);")
-            if not emit_lower(pc, lo, out):
+            if not emit_lower(pc, lo, out, pc_mask):
                 raise RuntimeError(f"Unsupported lower op 0x{lo:08X} at pc=0x{pc:04X}")
             for c in lanes_from_dest(u_wmask):
                 out.append(f"    vf[{shadow_reg}][{c}] = upVf[{c}];")
         else:
             if not emit_upper(hi, out, need_mac_here):
                 raise RuntimeError(f"Unsupported upper op 0x{hi:08X} at pc=0x{pc:04X}")
-            if not emit_lower(pc, lo, out):
+            if not emit_lower(pc, lo, out, pc_mask):
                 raise RuntimeError(f"Unsupported lower op 0x{lo:08X} at pc=0x{pc:04X}")
 
         if need_vibak_here:
@@ -884,7 +895,7 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
                 out.append(f"    {lps}")
 
         out.append("    ++cyc;")
-        next_pc = (pc + 8) & 0x3FF8
+        next_pc = (pc + 8) & pc_mask
         may_be_ebit_delay = (idx > 0 and has_ebit[idx - 1])
         may_be_branch_delay = (idx > 0 and has_branch[idx - 1]) or has_branch[idx]
         if may_be_ebit_delay:
@@ -906,12 +917,10 @@ def gen_program(name: str, h64: int, data: bytes) -> str:
     out.append("  flushXgkick();")
     out.append("  if (qPending) { q = qVal; }")
     out.append("  if (pPending) { p = pVal; }")
-    out.append("  commitMac(0xFFFFFFFFu);")
+    if has_fmand:
+        out.append("  commitMac(0xFFFFFFFFu);")
     out.append("  vf[0][0] = 0.0f; vf[0][1] = 0.0f; vf[0][2] = 0.0f; vf[0][3] = 1.0f;")
     out.append("  vi[0] = 0;")
-    out.append("  std::memcpy(st.vf, vf, sizeof(vf));")
-    out.append("  std::memcpy(st.acc, acc, sizeof(acc));")
-    out.append("  std::memcpy(st.vi, vi, sizeof(vi));")
     out.append("  st.q = q; st.p = p; st.i = ireg; st.mac = macReg; st.status = statusReg;")
     out.append("  st.pc = pc; st.ebit = false; st.branchPending = false;")
     out.append("  st.cycles += cyc;")
@@ -1028,9 +1037,40 @@ inline float vuEsin(float value) noexcept {
 static void vu1Xgkick(uint32_t qwordAddr, uint8_t *vuData, uint32_t dataSize,
                       GS &gs, PS2Memory *memory, uint64_t *outGifHash, uint64_t *outGifBytes, bool replaySink) {
     if (!vuData || dataSize == 0u) return;
-    static thread_local uint8_t pkt[65536];
     const uint32_t mask = dataSize - 1u;
-    uint32_t src = (qwordAddr * 16u) & mask;
+    const uint32_t startSrc = (qwordAddr * 16u) & mask;
+    uint32_t src = startSrc;
+    // Zero-copy fast path: single EOP GIFtag that does not wrap VU1 data RAM.
+    {
+        uint64_t tagLo = 0;
+        std::memcpy(&tagLo, vuData + src, 8u);
+        const bool eop = ((tagLo >> 15) & 1u) != 0u;
+        if (eop) {
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t flg = static_cast<uint32_t>((tagLo >> 58) & 3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u) nreg = 16u;
+            uint64_t tagBytes = 16u;
+            if (flg == 0u) tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+            else if (flg == 1u) tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1ull) & ~1ull) * 8u;
+            else tagBytes += static_cast<uint64_t>(nloop) * 16u;
+            if (tagBytes <= 65536u && startSrc + tagBytes <= dataSize) {
+                const uint32_t copied = static_cast<uint32_t>(tagBytes);
+                const uint8_t *ptr = vuData + startSrc;
+                if (outGifHash && outGifBytes) {
+                    uint64_t h = *outGifHash;
+                    for (uint32_t i = 0; i < copied; ++i) h = (h ^ ptr[i]) * 1099511628211ull;
+                    *outGifHash = h;
+                    *outGifBytes += copied;
+                }
+                if (replaySink) return;
+                if (memory) memory->submitGifPacket(GifPathId::Path1, ptr, copied);
+                else gs.processGIFPacket(ptr, copied);
+                return;
+            }
+        }
+    }
+    static thread_local uint8_t pkt[65536];
     uint32_t copied = 0u;
     while (copied + 16u <= sizeof(pkt)) {
         uint64_t tagLo = 0;
