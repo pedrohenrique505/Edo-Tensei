@@ -111,6 +111,8 @@ Gate de regressão automatizado: executa o `replay` e retorna `exit 0` (`PASS`) 
 | `--screenshot-on-anomaly` | `EDO_BATTLE_SCREENSHOT_DIR` | Salva quadros PPM (`first_anomaly_fN.ppm`, `visual_anomaly_fN.ppm` e `final_fN.ppm`) via `paraLLEl-GS` em `<out-dir>/screenshots/`. |
 | `--quiet` | `EDO_BATTLE_STDERR=0` | Suprime o eco das anomalias no `stderr`, gravando apenas em `report.txt` e `events.jsonl`. |
 | *(apenas env)* | `EDO_BATTLE_UI=1` | Abre a janela ImGui `Battle Debugger [F2]` automaticamente ao iniciar. |
+| *(apenas env)* | `EDO_DIAG_WAIT=1` | Imprime `[edo-diag:wait]` por segundo na luta: tempo dormido do scheduler por motivo, VBlank/s e atraso do VBlank (ver [`diagnostico-espera-gamethread-batalha.md`](diagnostico-espera-gamethread-batalha.md)). |
+| *(apenas env)* | `EDO_ALLOW_PTRACE=1` | Chama `PR_SET_PTRACER_ANY` para permitir `eu-stack`/`gdb -p` sem sudo com `ptrace_scope=1`. |
 
 ---
 

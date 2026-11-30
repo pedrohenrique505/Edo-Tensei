@@ -39,3 +39,4 @@ No modo interativo (`tools/battle_debug.sh run --overlay-3d`), **`F2`** abre o p
 
 - [`docs/diagnostico-luta-livre.md`](docs/diagnostico-luta-livre.md): reprodução da Luta Livre (`tools/luta_livre.sh`), patches IOP/SPU2/MMI (`PHMADH`) e reserva de `sbrk`.
 - [`docs/diagnostico-tela-preta-camera-batalha.md`](docs/diagnostico-tela-preta-camera-batalha.md): cadeia de explosão da câmera 3D na batalha (`ovl_btl_FUN_006e99f0` / `atan2` / soft-float `double`) e patches `0069`/`0070`.
+- [`docs/diagnostico-espera-gamethread-batalha.md`](docs/diagnostico-espera-gamethread-batalha.md): GameThread na luta é limitada por CPU (não por espera); `EDO_DIAG_WAIT`, `EDO_ALLOW_PTRACE` e perfil por subsistema (issue #5).
