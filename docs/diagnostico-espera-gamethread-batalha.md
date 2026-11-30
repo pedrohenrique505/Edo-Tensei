@@ -27,15 +27,15 @@ nenhuma amostra de pilha caiu em mutex ou fence.
 
 ## Perfil da GameThread na luta (120 amostras `eu-stack`)
 
-| Parte | % |
+| Parte | % aprox. |
 | --- | --- |
-| VU1 (executor nativo, contabilizado sob `VU1Interpreter::run`) | 32,5 |
-| Microprogramas VU0 via `VCALLMSR`, **interpretados** | 15,8 |
-| paraLLEl-GS (`gif_transfer`, swizzle, flush) | 11,7 |
-| Código guest recompilado (folha) | 10,8 |
-| VIF1/DMA (`processVIF1Data`) | 10,0 |
-| IOP (`advanceIopEeCycles`, inclusive dentro de `waitForEvent`) | 6,7 |
-| Timers/ciclos | 3,3 |
+| VU1 nativo (`run_prog_*`; no `eu-stack` aparece como quadro folha sem símbolo sob `VU1Interpreter::run`) | ~18 |
+| Microprogramas VU0 via `VCALLMSR`, **interpretados** | ~16 |
+| paraLLEl-GS (`gif_transfer`, swizzle, flush, `packed_RGBAQ`) | ~15 |
+| Código guest recompilado (folha) | ~11 |
+| VIF1/DMA (`processVIF1Data`) | ~10 |
+| IOP (`advanceIopEeCycles`, inclusive dentro de `waitForEvent`) | ~7 |
+| Timers/ciclos | ~3 |
 
 `[DEBUG-prof:vu1]` confirma que 100% das chamadas VU1 da luta usam o executor
 nativo (`native=41705 interp=0`, ~355 ms/s). O executor nativo só cobre
