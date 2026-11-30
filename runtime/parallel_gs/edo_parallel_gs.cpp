@@ -15,10 +15,12 @@
 #include "thread_id.hpp"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 extern std::atomic<bool> g_edoDiagBattleActive;
 
@@ -42,7 +44,178 @@ unsigned bitsPerPixel(unsigned psm)
 class ShadowSink final : public GSGifSink
 {
 public:
-    ShadowSink(PS2Runtime &runtime, bool present) : m_runtime(runtime), m_present(present) {}
+    ShadowSink(PS2Runtime &runtime, bool present) : m_runtime(runtime), m_present(present)
+    {
+        const char *syncEnv = std::getenv("EDO_GS_SYNC");
+        m_asyncEnabled = !(syncEnv && *syncEnv && *syncEnv != '0');
+        if (m_asyncEnabled)
+        {
+            m_frontBuf.reserve(4 * 1024 * 1024);
+            m_backBuf.reserve(4 * 1024 * 1024);
+            m_workerThread = std::thread([this]() { workerMain(); });
+        }
+    }
+
+    ~ShadowSink()
+    {
+        if (m_workerThread.joinable())
+        {
+            {
+                std::lock_guard<std::mutex> lk(m_qMutex);
+                m_workerStop = true;
+            }
+            m_qCv.notify_all();
+            m_workerThread.join();
+        }
+    }
+
+    struct LatchPrivRegs
+    {
+        uint64_t smode1, pmode, smode2, dispfb1, display1, dispfb2, display2, bgcolor;
+    };
+
+    enum class QueueOp : uint8_t
+    {
+        GifPacket = 1,
+        Register = 2,
+        NativeUpload = 3,
+        Clear = 4,
+        DirectWrite = 5,
+        Reset = 6,
+        Latch = 7,
+        LocalToHost = 8,
+    };
+
+    static constexpr size_t kMaxQueueBytes = 16 * 1024 * 1024;
+    static constexpr uint32_t kMaxPendingLatches = 2;
+
+    void appendRaw(const void *src, size_t n)
+    {
+        const size_t old = m_frontBuf.size();
+        m_frontBuf.resize(old + n);
+        std::memcpy(m_frontBuf.data() + old, src, n);
+    }
+
+    void drainQueue()
+    {
+        if (!m_asyncEnabled)
+            return;
+        std::unique_lock<std::mutex> lk(m_qMutex);
+        m_qCv.notify_one();
+        m_qDrainedCv.wait(lk, [this]() {
+            return m_frontBuf.empty() && !m_workerBusy;
+        });
+    }
+
+    void workerMain()
+    {
+        while (true)
+        {
+            {
+                std::unique_lock<std::mutex> lk(m_qMutex);
+                m_workerBusy = false;
+                m_qDrainedCv.notify_all();
+                m_qSpaceCv.notify_all();
+                m_workerSleeping = true;
+                m_qCv.wait(lk, [this]() {
+                    return !m_frontBuf.empty() || m_workerStop;
+                });
+                m_workerSleeping = false;
+                if (m_frontBuf.empty() && m_workerStop)
+                    break;
+                m_backBuf.swap(m_frontBuf);
+                m_frontBuf.clear();
+                m_workerBusy = true;
+                m_qSpaceCv.notify_all();
+            }
+
+            const uint8_t *p = m_backBuf.data();
+            const size_t total = m_backBuf.size();
+            size_t pos = 0;
+            while (pos < total)
+            {
+                const QueueOp op = static_cast<QueueOp>(p[pos++]);
+                switch (op)
+                {
+                case QueueOp::GifPacket:
+                {
+                    uint32_t sz = 0;
+                    std::memcpy(&sz, p + pos, 4);
+                    pos += 4;
+                    onGifPacketImpl(p + pos, sz);
+                    pos += sz;
+                    break;
+                }
+                case QueueOp::Register:
+                {
+                    const uint8_t regAddr = p[pos++];
+                    uint64_t val = 0;
+                    std::memcpy(&val, p + pos, 8);
+                    pos += 8;
+                    onRegisterImpl(regAddr, val);
+                    break;
+                }
+                case QueueOp::NativeUpload:
+                {
+                    uint64_t regs[4];
+                    uint32_t sz = 0;
+                    std::memcpy(regs, p + pos, 32);
+                    pos += 32;
+                    std::memcpy(&sz, p + pos, 4);
+                    pos += 4;
+                    onNativeUploadImpl(regs[0], regs[1], regs[2], regs[3], p + pos, sz);
+                    pos += sz;
+                    break;
+                }
+                case QueueOp::Clear:
+                {
+                    uint32_t ctxIdx = 0, rgba = 0;
+                    std::memcpy(&ctxIdx, p + pos, 4);
+                    std::memcpy(&rgba, p + pos + 4, 4);
+                    pos += 8;
+                    onClearImpl(ctxIdx, rgba);
+                    break;
+                }
+                case QueueOp::DirectWrite:
+                {
+                    uint32_t args[6];
+                    std::memcpy(args, p + pos, 24);
+                    pos += 24;
+                    onDirectWriteImpl(args[0], args[1], args[2], args[3], args[4], args[5]);
+                    break;
+                }
+                case QueueOp::Reset:
+                {
+                    onResetImpl();
+                    break;
+                }
+                case QueueOp::Latch:
+                {
+                    LatchPrivRegs priv{};
+                    std::memcpy(&priv, p + pos, sizeof(priv));
+                    pos += sizeof(priv);
+                    onLatchImpl(priv);
+                    {
+                        std::lock_guard<std::mutex> lk(m_qMutex);
+                        if (m_pendingLatches > 0)
+                            --m_pendingLatches;
+                    }
+                    m_qSpaceCv.notify_all();
+                    break;
+                }
+                case QueueOp::LocalToHost:
+                {
+                    uint32_t maxBytes = 0;
+                    std::memcpy(&maxBytes, p + pos, 4);
+                    pos += 4;
+                    onLocalToHostRequestImpl(maxBytes);
+                    break;
+                }
+                }
+            }
+            m_backBuf.clear();
+        }
+    }
 
     bool ensureInit()
     {
@@ -110,6 +283,36 @@ public:
     }
 
     void onGifPacket(const uint8_t *data, uint32_t sizeBytes) override
+    {
+        if (!m_asyncEnabled)
+        {
+            onGifPacketImpl(data, sizeBytes);
+            return;
+        }
+        bool wake = false;
+        {
+            std::unique_lock<std::mutex> lk(m_qMutex);
+            if (m_frontBuf.size() + 5 + sizeBytes > kMaxQueueBytes)
+            {
+                m_qCv.notify_one();
+                m_qSpaceCv.wait(lk, [this, sizeBytes]() {
+                    return m_frontBuf.size() + 5 + sizeBytes <= kMaxQueueBytes || m_frontBuf.empty() || m_workerStop;
+                });
+            }
+            const uint8_t op = static_cast<uint8_t>(QueueOp::GifPacket);
+            const size_t old = m_frontBuf.size();
+            m_frontBuf.resize(old + 5 + sizeBytes);
+            uint8_t *dst = m_frontBuf.data() + old;
+            dst[0] = op;
+            std::memcpy(dst + 1, &sizeBytes, 4);
+            std::memcpy(dst + 5, data, sizeBytes);
+            wake = m_workerSleeping && (m_frontBuf.size() >= 65536u);
+        }
+        if (wake)
+            m_qCv.notify_one();
+    }
+
+    void onGifPacketImpl(const uint8_t *data, uint32_t sizeBytes)
     {
         const bool timeThis = m_profEnabled || (diagBattle());
         const auto t0 = timeThis ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -277,6 +480,29 @@ public:
 
     void onRegister(uint8_t regAddr, uint64_t value) override
     {
+        if (!m_asyncEnabled)
+        {
+            onRegisterImpl(regAddr, value);
+            return;
+        }
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(m_qMutex);
+            const uint8_t op = static_cast<uint8_t>(QueueOp::Register);
+            const size_t old = m_frontBuf.size();
+            m_frontBuf.resize(old + 10);
+            uint8_t *dst = m_frontBuf.data() + old;
+            dst[0] = op;
+            dst[1] = regAddr;
+            std::memcpy(dst + 2, &value, 8);
+            wake = m_workerSleeping && (m_frontBuf.size() >= 65536u);
+        }
+        if (wake)
+            m_qCv.notify_one();
+    }
+
+    void onRegisterImpl(uint8_t regAddr, uint64_t value)
+    {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
             return;
@@ -298,6 +524,36 @@ public:
 
     void onNativeUpload(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
                         uint64_t trxdir, const uint8_t *data, uint32_t sizeBytes) override
+    {
+        if (!m_asyncEnabled)
+        {
+            onNativeUploadImpl(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+            return;
+        }
+        {
+            std::unique_lock<std::mutex> lk(m_qMutex);
+            if (m_frontBuf.size() + 37 + sizeBytes > kMaxQueueBytes)
+            {
+                m_qCv.notify_one();
+                m_qSpaceCv.wait(lk, [this, sizeBytes]() {
+                    return m_frontBuf.size() + 37 + sizeBytes <= kMaxQueueBytes || m_frontBuf.empty() || m_workerStop;
+                });
+            }
+            const uint8_t op = static_cast<uint8_t>(QueueOp::NativeUpload);
+            const uint64_t regs[4] = {bitbltbuf, trxpos, trxreg, trxdir};
+            const size_t old = m_frontBuf.size();
+            m_frontBuf.resize(old + 37 + sizeBytes);
+            uint8_t *dst = m_frontBuf.data() + old;
+            dst[0] = op;
+            std::memcpy(dst + 1, regs, 32);
+            std::memcpy(dst + 33, &sizeBytes, 4);
+            std::memcpy(dst + 37, data, sizeBytes);
+        }
+        m_qCv.notify_one();
+    }
+
+    void onNativeUploadImpl(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
+                            uint64_t trxdir, const uint8_t *data, uint32_t sizeBytes)
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
@@ -324,6 +580,22 @@ public:
     }
 
     void onLocalToHostRequest(uint32_t maxBytes) override
+    {
+        if (!m_asyncEnabled)
+        {
+            onLocalToHostRequestImpl(maxBytes);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_qMutex);
+            const uint8_t op = static_cast<uint8_t>(QueueOp::LocalToHost);
+            appendRaw(&op, 1);
+            appendRaw(&maxBytes, 4);
+        }
+        drainQueue();
+    }
+
+    void onLocalToHostRequestImpl(uint32_t maxBytes)
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
@@ -407,6 +679,23 @@ public:
 
     void onClear(uint32_t contextIndex, uint32_t rgba) override
     {
+        if (!m_asyncEnabled)
+        {
+            onClearImpl(contextIndex, rgba);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_qMutex);
+            const uint8_t op = static_cast<uint8_t>(QueueOp::Clear);
+            appendRaw(&op, 1);
+            appendRaw(&contextIndex, 4);
+            appendRaw(&rgba, 4);
+        }
+        m_qCv.notify_one();
+    }
+
+    void onClearImpl(uint32_t contextIndex, uint32_t rgba)
+    {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
             return;
@@ -433,6 +722,24 @@ public:
     void onDirectWrite(uint32_t psm, uint32_t base, uint32_t bw,
                        uint32_t x, uint32_t y, uint32_t value) override
     {
+        if (!m_asyncEnabled)
+        {
+            onDirectWriteImpl(psm, base, bw, x, y, value);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_qMutex);
+            const uint8_t op = static_cast<uint8_t>(QueueOp::DirectWrite);
+            const uint32_t args[6] = {psm, base, bw, x, y, value};
+            appendRaw(&op, 1);
+            appendRaw(args, sizeof(args));
+        }
+        m_qCv.notify_one();
+    }
+
+    void onDirectWriteImpl(uint32_t psm, uint32_t base, uint32_t bw,
+                           uint32_t x, uint32_t y, uint32_t value)
+    {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (!ensureInit())
             return;
@@ -446,12 +753,55 @@ public:
 
     void onReset() override
     {
+        if (!m_asyncEnabled)
+        {
+            onResetImpl();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_qMutex);
+            const uint8_t op = static_cast<uint8_t>(QueueOp::Reset);
+            appendRaw(&op, 1);
+        }
+        drainQueue();
+    }
+
+    void onResetImpl()
+    {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         if (m_ready)
             resetGpu();
     }
 
     void onLatch() override
+    {
+        const GSRegisters &src = m_runtime.memory().gs();
+        LatchPrivRegs priv{
+            src.smode1, src.pmode, src.smode2, src.dispfb1,
+            src.display1, src.dispfb2, src.display2, src.bgcolor};
+        if (!m_asyncEnabled)
+        {
+            onLatchImpl(priv);
+            return;
+        }
+        {
+            std::unique_lock<std::mutex> lk(m_qMutex);
+            if (m_pendingLatches >= kMaxPendingLatches)
+            {
+                m_qCv.notify_one();
+                m_qSpaceCv.wait(lk, [this]() {
+                    return m_pendingLatches < kMaxPendingLatches || m_workerStop;
+                });
+            }
+            const uint8_t op = static_cast<uint8_t>(QueueOp::Latch);
+            appendRaw(&op, 1);
+            appendRaw(&priv, sizeof(priv));
+            ++m_pendingLatches;
+        }
+        m_qCv.notify_one();
+    }
+
+    void onLatchImpl(const LatchPrivRegs &priv)
     {
         const bool timeLatch = diagBattle();
         const auto tl0 = timeLatch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -461,7 +811,6 @@ public:
             std::lock_guard<std::recursive_mutex> lock(m_mutex);
             if (!ensureInit())
                 return;
-            const GSRegisters &priv = m_runtime.memory().gs();
             auto &p = m_gpu.get_priv_register_state();
             std::memcpy(&p.smode1, &priv.smode1, 8);
             std::memcpy(&p.pmode, &priv.pmode, 8);
@@ -872,6 +1221,18 @@ private:
     std::atomic<uint64_t> m_profCopyNs{0};
     uint64_t m_lastDiagSmode2 = ~0ull, m_lastDiagPmode = ~0ull;
     uint64_t m_diagScanmskWrites = 0, m_diagLastScanmsk = 0;
+    bool m_asyncEnabled = true;
+    std::mutex m_qMutex;
+    std::condition_variable m_qCv;
+    std::condition_variable m_qSpaceCv;
+    std::condition_variable m_qDrainedCv;
+    std::vector<uint8_t> m_frontBuf;
+    std::vector<uint8_t> m_backBuf;
+    bool m_workerStop = false;
+    bool m_workerSleeping = false;
+    bool m_workerBusy = false;
+    uint32_t m_pendingLatches = 0;
+    std::thread m_workerThread;
     void noteScanmsk(uint64_t v, const uint8_t *data, uint32_t sizeBytes, size_t atOff, uint64_t tagLo, uint64_t tagHi)
     {
         ++m_diagScanmskWrites;
