@@ -1,42 +1,22 @@
-# AGENTS.md — `edo-tensei`
+# `edo-tensei`
 
 Recompilação estática nativa de *Naruto Shippuden: Ultimate Ninja 5* (PAL `SLES_556.05`) sobre `PS2Recomp` + `paraLLEl-GS`.
 
-## Build e Execução
-
-- Compilar `edo-tensei` (`ninja` não está no `$PATH` padrão):
-  ```bash
-  /home/zathura/Projects/GhidraMCP/.venv/bin/ninja -C build edo-tensei
-  ```
-- **Regras de rebuild rápido:**
-  - Edições em `runtime/overrides/*.cpp`, `runtime/debug/battle_debugger.{h,cpp}`, `runtime/parallel_gs/*.cpp` ou `ps2_debug_panel.cpp` recompilam em **~8–15s**.
-  - Evite adicionar novos `.cpp` em `runtime/` sem necessidade (`CONFIGURE_DEPENDS` regera o CMake em ~3,5 min).
-  - Evite alterar `external/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h` ou `ps2_runtime.h` para diagnósticos: ambos estão no PCH e disparam rebuild de 4496 TUs (~38 min).
-  - Alterações definitivas em `external/PS2Recomp/` devem ser salvas em `patches/ps2recomp/`.
-
-## Battle Debugger (CLI-first)
-
-Para diagnosticar bugs de **câmera**, **colisão/física**, **matrizes**, **lutadores (`P1`/`P2`)**, **soft-float/matemática recompilada**, inspecionar **structs em RDRAM** ou validar correções antes/depois em lutas (`BTL.BIN`), use `tools/battle_debug.sh` e consulte [`docs/battle-debugger.md`](docs/battle-debugger.md) para a referência completa de comandos, flags, watchdogs e limitações.
+## Build e fluxo de edição
 
 ```bash
-# Captura automatizada da Luta Livre com trace de lutadores, screenshots e auto-stop
-tools/battle_debug.sh replay --trace-fighters --screenshot-on-anomaly --stop-after 30 --timeout 85
-
-# Triagem ranqueada, inspeção de structs e filtro JSONL
-tools/battle_debug.sh top
-tools/battle_debug.sh snapshot --bad-only
-tools/battle_debug.sh jsonl --cat MATH --limit 30
-
-# Isolamento A/B (substitui soft-float double pelo host) e gate de regressão
-tools/battle_debug.sh replay --host-math --stop-after 30 --out-dir .cache/battle-debug-host
-tools/battle_debug.sh diff .cache/battle-debug/report.txt .cache/battle-debug-host/report.txt
-tools/battle_debug.sh check --baseline .cache/battle-debug/report.txt --stop-after 30
+cmake --build build --target edo-tensei
 ```
 
-No modo interativo (`tools/battle_debug.sh run --overlay-3d`), **`F2`** abre o painel ImGui do Battle Debugger (`F1` abre o Runtime Debugger).
+- **Rebuild rápido (~8–15s):** concentre edições nos `.cpp` já existentes em `runtime/` (`runtime/overrides/edo_overrides.cpp`, `runtime/debug/battle_debugger.{h,cpp}`, `runtime/parallel_gs/edo_parallel_gs.cpp`) ou em `ps2_debug_panel.cpp`. Criar novos `.cpp` em `runtime/` dispara `CONFIGURE_DEPENDS` (~3,5 min).
+- **Headers no PCH:** coloque probes e diagnósticos nos `.cpp` de `runtime/` em vez de `external/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h` ou `ps2_runtime.h` (ambos estão no PCH e recompilam ~4500 TUs).
+- **Microprogramas VU0/VU1 nativos:** para adicionar ou iterar microprogramas sem recompilar `generated/vu1_recompiled.cpp`, gere um `.inc` via `tools/gen_vu1_native.py` e inclua em `runtime/overrides/edo_vu0_native.inc` (registrado em `ps2_vu1_register_native_executor`, que aceita múltiplos executores).
+- **Patches upstream:** salve toda alteração definitiva em `external/PS2Recomp/` como patch numerado em `patches/ps2recomp/`.
+- **GS assíncrono:** o sink `paraLLEl-GS` processa pacotes GIF e scanouts em worker thread dedicada; use `EDO_GS_SYNC=1` para isolar regressões em modo síncrono.
 
-## Diagnósticos Existentes
+## Referências (ler sob demanda)
 
-- [`docs/diagnostico-luta-livre.md`](docs/diagnostico-luta-livre.md): reprodução da Luta Livre (`tools/luta_livre.sh`), patches IOP/SPU2/MMI (`PHMADH`) e reserva de `sbrk`.
-- [`docs/diagnostico-tela-preta-camera-batalha.md`](docs/diagnostico-tela-preta-camera-batalha.md): cadeia de explosão da câmera 3D na batalha (`ovl_btl_FUN_006e99f0` / `atan2` / soft-float `double`) e patches `0069`/`0070`.
-- [`docs/diagnostico-espera-gamethread-batalha.md`](docs/diagnostico-espera-gamethread-batalha.md): GameThread na luta é limitada por CPU (não por espera); `EDO_DIAG_WAIT`, `EDO_ALLOW_PTRACE` e perfil por subsistema (issue #5).
+- [`docs/battle-debugger.md`](docs/battle-debugger.md) — ler ao depurar lutas (`BTL.BIN`), câmera, colisão, `P1`/`P2`, soft-float, dumps de RDRAM, regressões ou benchmarks de FPS via `tools/battle_debug.sh` (painel ImGui em `F2`, Runtime Debugger em `F1`).
+- [`docs/diagnostico-luta-livre.md`](docs/diagnostico-luta-livre.md) — ler ao investigar boot até a Luta Livre (`tools/luta_livre.sh`), IOP/SPU2, MMI (`PHMADH`) ou reserva de `sbrk`.
+- [`docs/diagnostico-tela-preta-camera-batalha.md`](docs/diagnostico-tela-preta-camera-batalha.md) — ler ao investigar câmera 3D corrompida, `atan2` ou divergências de soft-float `double` em batalha.
+- [`docs/diagnostico-espera-gamethread-batalha.md`](docs/diagnostico-espera-gamethread-batalha.md) — ler ao investigar gargalos de CPU/FPS na batalha, espera do scheduler (`EDO_DIAG_WAIT=1`) ou amostragem de pilha com `eu-stack` (`EDO_ALLOW_PTRACE=1`).
