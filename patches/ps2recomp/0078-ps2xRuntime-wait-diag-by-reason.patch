@@ -1,0 +1,183 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: diagnostico de espera do scheduler por motivo
+
+EDO_DIAG_WAIT=1 soma, apenas com o overlay de batalha ativo, o tempo que a
+thread do scheduler dorme em waitForEvent (por tipo do prazo: VBlank, alarme,
+timer EE, outro, sem prazo) e no pacing de processDueDeadlines, alem do
+atraso de cada VBlankStart em relacao ao prazo de host e do quanto o prazo
+de espera ocioso passa do VBlank mais cedo. Imprime [edo-diag:wait] por
+segundo. Sem a variavel o custo e um load relaxado por espera.
+
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+@@ -58,6 +60,71 @@
+     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+ 
++    // EDO_DIAG_WAIT=1: soma o tempo que a thread do scheduler dorme por motivo,
++    // apenas com o overlay de batalha ativo, e imprime um resumo por segundo.
++    enum WaitReason : unsigned
++    {
++        kWaitIdleVBlank,
++        kWaitIdleAlarm,
++        kWaitIdleTimer,
++        kWaitIdleOther,
++        kWaitIdleForever,
++        kWaitPacing,
++        kWaitReasonCount
++    };
++    struct WaitStats
++    {
++        uint64_t ns[kWaitReasonCount] = {};
++        uint64_t calls[kWaitReasonCount] = {};
++        uint64_t vblanks = 0;
++        uint64_t vblankLateNs = 0;
++        uint64_t vblankLateMaxNs = 0;
++        uint64_t idleOvershootNs = 0;
++        std::chrono::steady_clock::time_point last{};
++    };
++    WaitStats g_waitStats;
++    bool waitDiagEnabled()
++    {
++        static const bool env = []
++        {
++            const char *v = std::getenv("EDO_DIAG_WAIT");
++            return v && *v && *v != '0';
++        }();
++        return env && g_edoDiagBattleActive.load(std::memory_order_relaxed);
++    }
++    void noteWait(WaitReason reason, std::chrono::steady_clock::time_point start)
++    {
++        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++        g_waitStats.ns[reason] += static_cast<uint64_t>(ns);
++        g_waitStats.calls[reason]++;
++    }
++    void reportWaitStats()
++    {
++        auto &st = g_waitStats;
++        const auto now = std::chrono::steady_clock::now();
++        if (st.last == std::chrono::steady_clock::time_point{})
++        {
++            st.last = now;
++            return;
++        }
++        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last).count();
++        if (ms < 1000)
++            return;
++        static const char *names[kWaitReasonCount] = {"idle_vblank", "idle_alarm", "idle_timer", "idle_other", "idle_forever", "pacing"};
++        char buf[512];
++        int n = std::snprintf(buf, sizeof(buf), "[edo-diag:wait] t=%.3f ms=%lld vblank/s=%.1f late_avg_ms=%.2f late_max_ms=%.2f overshoot_ms=%.1f",
++                              std::chrono::duration<double>(now.time_since_epoch()).count(),
++                              static_cast<long long>(ms), st.vblanks * 1000.0 / ms,
++                              st.vblanks ? st.vblankLateNs / 1e6 / st.vblanks : 0.0, st.vblankLateMaxNs / 1e6,
++                              st.idleOvershootNs / 1e6);
++        for (unsigned i = 0; i < kWaitReasonCount && n > 0 && n < static_cast<int>(sizeof(buf)); ++i)
++            n += std::snprintf(buf + n, sizeof(buf) - n, " %s=%.1fms/%llu", names[i], st.ns[i] / 1e6,
++                               static_cast<unsigned long long>(st.calls[i]));
++        std::fprintf(stderr, "%s\n", buf);
++        st = WaitStats{};
++        st.last = now;
++    }
++
+     template <typename Map>
+     int allocatePositiveId(int &nextId, const Map &objects)
+     {
+@@ -1868,9 +1935,12 @@
+ 
+             if (now < pacingDeadline)
+             {
++                const bool diag = waitDiagEnabled();
+                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
+                                      { return !m_events.empty() ||
+                                               m_stopRequested.load(std::memory_order_acquire); });
++                if (diag)
++                    noteWait(kWaitPacing, now);
+                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+                 {
+                     updateNextDeadline();
+@@ -1915,6 +1985,17 @@
+         {
+             if (scheduled.event.type == EeEventType::VBlankStart)
+             {
++                if (waitDiagEnabled())
++                {
++                    const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                          std::chrono::steady_clock::now() - scheduled.hostDeadline)
++                                          .count();
++                    const uint64_t lateNs = late > 0 ? static_cast<uint64_t>(late) : 0u;
++                    g_waitStats.vblanks++;
++                    g_waitStats.vblankLateNs += lateNs;
++                    g_waitStats.vblankLateMaxNs = std::max(g_waitStats.vblankLateMaxNs, lateNs);
++                    reportWaitStats();
++                }
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               scheduled.hostDeadline + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+@@ -2084,15 +2165,20 @@
+     }
+     const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
+     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
++    const bool diag = waitDiagEnabled();
++    const auto waitStart = diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     if (m_deadlines.empty() && !hasTimerDeadline)
+     {
+         m_eventCv.wait(lock, [this]()
+                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
++        if (diag)
++            noteWait(kWaitIdleForever, waitStart);
+         return;
+     }
+ 
+     uint64_t deadlineCycle = 0u;
+     auto hostDeadline = std::chrono::steady_clock::time_point::max();
++    WaitReason reason = kWaitIdleOther;
+     if (!m_deadlines.empty())
+     {
+         const auto next = std::min_element(m_deadlines.begin(), m_deadlines.end(),
+@@ -2106,6 +2192,10 @@
+                                            });
+         deadlineCycle = next->deadlineCycle;
+         hostDeadline = next->hostDeadline;
++        reason = next->event.type == EeEventType::VBlankStart || next->event.type == EeEventType::VBlankEnd
++                     ? kWaitIdleVBlank
++                 : next->event.type == EeEventType::Alarm ? kWaitIdleAlarm
++                                                          : kWaitIdleOther;
+     }
+     if (hasTimerDeadline)
+     {
+@@ -2114,12 +2204,26 @@
+         {
+             deadlineCycle = m_eeCycle + timerCycles;
+             hostDeadline = timerHostDeadline;
++            reason = kWaitIdleTimer;
+         }
+     }
++    if (diag)
++    {
++        // Quanto o prazo escolhido passa do VBlank mais cedo em tempo de host.
++        auto earliestVBlank = std::chrono::steady_clock::time_point::max();
++        for (const ScheduledEvent &item : m_deadlines)
++            if (item.event.type == EeEventType::VBlankStart && item.hostDeadline < earliestVBlank)
++                earliestVBlank = item.hostDeadline;
++        if (earliestVBlank != std::chrono::steady_clock::time_point::max() && hostDeadline > earliestVBlank)
++            g_waitStats.idleOvershootNs += static_cast<uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(hostDeadline - std::max(earliestVBlank, waitStart)).count());
++    }
+ 
+     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                                { return !m_events.empty() ||
+                                                         m_stopRequested.load(std::memory_order_acquire); });
++    if (diag)
++        noteWait(reason, waitStart);
+     if (!signaled)
+     {
+         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

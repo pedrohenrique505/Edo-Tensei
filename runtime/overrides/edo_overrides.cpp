@@ -30,6 +30,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <sys/prctl.h>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -708,6 +709,12 @@ namespace
         runtime.replaceFunction(0x0019FEC0u, updateNodeWorldMatrix_0019fec0);
         edo_debug::BattleDebugger::instance().initFromEnv();
         edo_debug::BattleDebugger::instance().installCoreHooks(runtime);
+        // EDO_ALLOW_PTRACE=1 libera attach de eu-stack/gdb sem sudo mesmo com
+        // yama ptrace_scope=1 (amostragem de pilha da GameThread).
+        if (const char *pt = std::getenv("EDO_ALLOW_PTRACE"); pt && *pt && *pt != '0')
+        {
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        }
         runtime.replaceFunction(0x003D5700u, ratioClamp1f_003d5700);
         runtime.replaceFunction(0x0015F068u, ttyWrite);
         runtime.replaceFunction(0x00162808u, sifBindRpcBlocking);
