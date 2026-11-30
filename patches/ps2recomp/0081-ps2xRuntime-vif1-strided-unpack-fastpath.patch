@@ -1,0 +1,165 @@
+From: Edo Tensei <edo-tensei@local>
+Subject: [PATCH] ps2xRuntime: add strided (wl==1) and V2/V3-16/8 fast paths to VIF1 UNPACK
+
+Generaliza o fast-path de UNPACK unmasked/mode 0 em PS2Memory::processVIF1Data
+para cobrir tambem STCYCL com skipping write (wl == 1, stride = cl) e os formatos
+V2-16, V3-16, V2-8 e V3-8.
+
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -667,22 +667,35 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             {
+                 const uint8_t *srcBase = data + pos;
+                 const uint32_t mode = vif1_regs.mode & 3u;
+-                // Fast path: unmasked, mode 0 (no ROW add), contiguous writes (cl == wl).
+-                if (!maskEnable && mode == 0u && cl == wl)
++                // Fast path: unmasked, mode 0 (no ROW add), contiguous (cl == wl) or strided skipping (wl == 1).
++                if (!maskEnable && mode == 0u && (cl == wl || wl == 1u))
+                 {
++                    const uint32_t strideQ = (cl == wl) ? 1u : cl;
+                     if (vl == 0u && vn == 3u) // V4-32: raw 16-byte qwords
+                     {
+-                        uint32_t rem = writeVectorCount;
+                         uint32_t dstQ = vuAddr;
+                         const uint8_t *srcP = srcBase;
+-                        while (rem > 0u)
++                        if (strideQ == 1u)
+                         {
+-                            const uint32_t chunk = std::min<uint32_t>(rem, 1024u - dstQ);
+-                            std::memcpy(m_vu1Data + dstQ * 16u, srcP, chunk * 16u);
+-                            srcP += chunk * 16u;
+-                            dstQ = (dstQ + chunk) & 0x3FFu;
+-                            rem -= chunk;
++                            uint32_t rem = writeVectorCount;
++                            while (rem > 0u)
++                            {
++                                const uint32_t chunk = std::min<uint32_t>(rem, 1024u - dstQ);
++                                std::memcpy(m_vu1Data + dstQ * 16u, srcP, chunk * 16u);
++                                srcP += chunk * 16u;
++                                dstQ = (dstQ + chunk) & 0x3FFu;
++                                rem -= chunk;
++                            }
++                        }
++                        else
++                        {
++                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
++                            {
++                                std::memcpy(m_vu1Data + dstQ * 16u, srcP, 16u);
++                                srcP += 16u;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
++                            }
+                         }
+                         pos += totalBytes;
+                         if (pos > sizeBytes)
+@@ -697,7 +710,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                         {
+                             std::memcpy(m_vu1Data + dstQ * 16u, srcP, copyB);
+                             srcP += copyB;
+-                            dstQ = (dstQ + 1u) & 0x3FFu;
++                            dstQ = (dstQ + strideQ) & 0x3FFu;
+                         }
+                         pos += totalBytes;
+                         if (pos > sizeBytes)
+@@ -717,7 +730,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                                 uint32_t out[4] = {raw[0], raw[1], raw[2], raw[3]};
+                                 std::memcpy(m_vu1Data + dstQ * 16u, out, 16u);
+                                 srcP += 8u;
+-                                dstQ = (dstQ + 1u) & 0x3FFu;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
+                             }
+                         }
+                         else
+@@ -729,7 +742,41 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                                 int32_t out[4] = {raw[0], raw[1], raw[2], raw[3]};
+                                 std::memcpy(m_vu1Data + dstQ * 16u, out, 16u);
+                                 srcP += 8u;
+-                                dstQ = (dstQ + 1u) & 0x3FFu;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
++                            }
++                        }
++                        pos += totalBytes;
++                        if (pos > sizeBytes)
++                            break;
++                        continue;
++                    }
++                    else if (vl == 1u && (vn == 1u || vn == 2u)) // V2-16 / V3-16
++                    {
++                        const uint32_t comps = vn + 1u;
++                        const uint32_t srcStride = comps * 2u;
++                        uint32_t dstQ = vuAddr;
++                        const uint8_t *srcP = srcBase;
++                        if (zeroExtend)
++                        {
++                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
++                            {
++                                uint16_t raw[3]{};
++                                std::memcpy(raw, srcP, srcStride);
++                                uint32_t out[3] = {raw[0], raw[1], raw[2]};
++                                std::memcpy(m_vu1Data + dstQ * 16u, out, comps * 4u);
++                                srcP += srcStride;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
++                            }
++                        }
++                        else
++                        {
++                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
++                            {
++                                int16_t raw[3]{};
++                                std::memcpy(raw, srcP, srcStride);
++                                int32_t out[3] = {raw[0], raw[1], raw[2]};
++                                std::memcpy(m_vu1Data + dstQ * 16u, out, comps * 4u);
++                                srcP += srcStride;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
+                             }
+                         }
+                         pos += totalBytes;
+@@ -748,7 +795,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                                 uint32_t out[4] = {srcP[0], srcP[1], srcP[2], srcP[3]};
+                                 std::memcpy(m_vu1Data + dstQ * 16u, out, 16u);
+                                 srcP += 4u;
+-                                dstQ = (dstQ + 1u) & 0x3FFu;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
+                             }
+                         }
+                         else
+@@ -760,7 +807,38 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                                     static_cast<int8_t>(srcP[2]), static_cast<int8_t>(srcP[3])};
+                                 std::memcpy(m_vu1Data + dstQ * 16u, out, 16u);
+                                 srcP += 4u;
+-                                dstQ = (dstQ + 1u) & 0x3FFu;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
++                            }
++                        }
++                        pos += totalBytes;
++                        if (pos > sizeBytes)
++                            break;
++                        continue;
++                    }
++                    else if (vl == 2u && (vn == 1u || vn == 2u)) // V2-8 / V3-8
++                    {
++                        const uint32_t comps = vn + 1u;
++                        uint32_t dstQ = vuAddr;
++                        const uint8_t *srcP = srcBase;
++                        if (zeroExtend)
++                        {
++                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
++                            {
++                                uint32_t out[3] = {srcP[0], srcP[1], comps > 2u ? srcP[2] : 0u};
++                                std::memcpy(m_vu1Data + dstQ * 16u, out, comps * 4u);
++                                srcP += comps;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
++                            }
++                        }
++                        else
++                        {
++                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
++                            {
++                                int32_t out[3] = {
++                                    static_cast<int8_t>(srcP[0]), static_cast<int8_t>(srcP[1]),
++                                    comps > 2u ? static_cast<int8_t>(srcP[2]) : 0};
++                                std::memcpy(m_vu1Data + dstQ * 16u, out, comps * 4u);
++                                srcP += comps;
++                                dstQ = (dstQ + strideQ) & 0x3FFu;
+                             }
+                         }
+                         pos += totalBytes;
